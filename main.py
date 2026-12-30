@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Бот-питомец для Telegram Business + Mini App для просмотра переписок."""
+"""Бот-питомец для Telegram Business + закрытый Mini App для просмотра переписок."""
 import hashlib
 import hmac
 import html
@@ -68,8 +68,7 @@ HELP = ("🐾 <b>Команды</b>\n"
         ".покормить .погладить .поиграть .помыть\n"
         ".фото — новый портрет\n"
         ".тихо — выключить или включить сообщения от питомца\n"
-        ".отпустить — попрощаться\n"
-        ".browser — открыть просмотр переписок (только владельцу, в личке с ботом)")
+        ".отпустить — попрощаться")
 
 
 class TelegramError(Exception):
@@ -1101,10 +1100,15 @@ def main():
 
     try:
         api.call("setMyCommands", commands=[
-            {"command": "browser", "description": "📱 Переписки"},
             {"command": "pet", "description": "🐾 Показать питомца"},
             {"command": "help", "description": "❓ Помощь"},
         ])
+        if OWNER_ID:
+            api.call("setMyCommands", commands=[
+                {"command": "browser", "description": "📱 Переписки"},
+                {"command": "pet", "description": "🐾 Показать питомца"},
+                {"command": "help", "description": "❓ Помощь"},
+            ], scope={"type": "chat", "chat_id": OWNER_ID})
     except (TelegramError, OSError) as e:
         log.warning("setMyCommands: %s", e)
 
