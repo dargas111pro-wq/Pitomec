@@ -235,6 +235,7 @@ class Store:
                 conn_id TEXT,
                 owner_id INTEGER,
                 owner_name TEXT,
+                owner_username TEXT,
                 partner_name TEXT,
                 partner_username TEXT,
                 last_seen INTEGER
@@ -253,6 +254,7 @@ class Store:
                 UNIQUE(chat_id, message_id)
             )""")
             for table, col in (("biz_chats", "partner_username"),
+                               ("biz_chats", "owner_username"),
                                ("biz_messages", "from_username")):
                 cols = [r[1] for r in self.db.execute(f"PRAGMA table_info({table})")]
                 if col not in cols:
@@ -263,7 +265,7 @@ class Store:
                             "ON biz_chats(owner_id, last_seen)")
             self.db.commit()
 
-    def save_biz_message(self, msg, conn_id, owner_id, owner_name):
+    def save_biz_message(self, msg, conn_id, owner_id, owner_name, owner_username=""):
         chat_id = msg["chat"]["id"]
         chat = msg["chat"]
         partner_name = " ".join(filter(None, (chat.get("first_name"), chat.get("last_name")))) or "Друг"
@@ -272,23 +274,29 @@ class Store:
         from_id = sender.get("id")
         from_name = " ".join(filter(None, (sender.get("first_name"), sender.get("last_name")))) or "?"
         from_username = (sender.get("username") or "").strip()
+        if not partner_username and from_id == chat_id and from_username:
+            partner_username = from_username
         text = msg.get("text") or msg.get("caption") or ""
         media = _media_type(msg)
         file_id = _file_id(msg)
         now = msg.get("date") or int(time.time())
         with self.lock, self.db:
             self.db.execute("""INSERT INTO biz_chats
-                (chat_id, conn_id, owner_id, owner_name, partner_name, partner_username, last_seen)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
+                (chat_id, conn_id, owner_id, owner_name, owner_username,
+                 partner_name, partner_username, last_seen)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(chat_id) DO UPDATE SET
                     conn_id=excluded.conn_id,
                     owner_id=excluded.owner_id,
                     owner_name=excluded.owner_name,
+                    owner_username=CASE WHEN excluded.owner_username != ''
+                        THEN excluded.owner_username ELSE biz_chats.owner_username END,
                     partner_name=excluded.partner_name,
                     partner_username=CASE WHEN excluded.partner_username != ''
                         THEN excluded.partner_username ELSE biz_chats.partner_username END,
                     last_seen=excluded.last_seen""",
-                (chat_id, conn_id, owner_id, owner_name, partner_name, partner_username, now))
+                (chat_id, conn_id, owner_id, owner_name, owner_username,
+                 partner_name, partner_username, now))
             self.db.execute("""INSERT INTO biz_messages
                 (chat_id, message_id, from_id, from_name, from_username, text, media_type, file_id, date)
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -322,6 +330,24 @@ class Store:
                 ORDER BY date DESC, message_id DESC
                 LIMIT ? OFFSET ?
             """, (chat_id, limit, offset)).fetchall()
+
+    def owner_profile(self, owner_id):
+        with self.lock:
+            row = self.db.execute(
+                "SELECT owner_name, owner_username FROM biz_chats WHERE owner_id=? LIMIT 1",
+                (owner_id,)).fetchone()
+            chats = self.db.execute(
+                "SELECT COUNT(*) FROM biz_chats WHERE owner_id=?", (owner_id,)).fetchone()[0]
+            msgs = self.db.execute(
+                "SELECT COUNT(*) FROM biz_messages m JOIN biz_chats c ON c.chat_id=m.chat_id "
+                "WHERE c.owner_id=?", (owner_id,)).fetchone()[0]
+            return {
+                "id": owner_id,
+                "name": (row[0] if row and row[0] else "Владелец"),
+                "username": (row[1] if row and row[1] else ""),
+                "chats": chats,
+                "messages": msgs,
+            }
 
     def owner_ids(self):
         with self.lock:
@@ -625,8 +651,10 @@ class Bot:
                     owner = conn["user"]
                     owner_name = " ".join(filter(None, (owner.get("first_name"),
                                                         owner.get("last_name")))) or "Я"
+                    owner_username = (owner.get("username") or "").strip()
                     self.store.save_biz_message(
-                        message, message["business_connection_id"], owner["id"], owner_name)
+                        message, message["business_connection_id"], owner["id"],
+                        owner_name, owner_username)
             except (TelegramError, OSError) as e:
                 log.warning("Не сохранил бизнес-сообщение: %s", e)
 
@@ -886,6 +914,8 @@ class ApiHandler(BaseHTTPRequestHandler):
             return self._send_json({"ok": True})
         if path.startswith("/webapp/"):
             return self._serve_static(path[len("/webapp/"):] or "index.html")
+        if path == "/api/me":
+            return self._api_me()
         if path == "/api/chats":
             return self._api_chats()
         if path == "/api/messages":
@@ -905,6 +935,13 @@ class ApiHandler(BaseHTTPRequestHandler):
             self._send_json({"error": "forbidden"}, 403)
             return None
         return user
+
+    def _api_me(self):
+        user = self._auth_user()
+        if not user:
+            return
+        profile = self.bot_ref.store.owner_profile(user["id"])
+        self._send_json({"profile": profile})
 
     def _api_chats(self):
         user = self._auth_user()
