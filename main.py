@@ -1112,6 +1112,19 @@ def main():
     except (TelegramError, OSError) as e:
         log.warning("setMyCommands: %s", e)
 
+    # Кнопка меню: всем обычные команды, владельцу — Web App «Переписки»
+    public_url = os.getenv("PUBLIC_URL", "").strip()
+    try:
+        api.call("setChatMenuButton", menu_button={"type": "commands"})
+        if OWNER_ID and public_url:
+            api.call("setChatMenuButton", chat_id=OWNER_ID, menu_button={
+                "type": "web_app",
+                "text": "📱 Переписки",
+                "web_app": {"url": public_url.rstrip("/") + "/webapp/"},
+            })
+    except (TelegramError, OSError) as e:
+        log.warning("setChatMenuButton: %s", e)
+
     offset = None
     while True:
         try:
