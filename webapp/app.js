@@ -6,7 +6,8 @@ const initData = tg.initData;
 const myId = (tg.initDataUnsafe && tg.initDataUnsafe.user && tg.initDataUnsafe.user.id) || 0;
 const PAGE = 200;
 
-let currentChatId = null;
+let currentOwner = null;
+let currentChat = null;
 let currentOffset = 0;
 
 function api(path, params = {}) {
@@ -38,20 +39,32 @@ function formatTime(ts) {
   return d.toLocaleTimeString('ru-RU', { hour: '2-digit', minute: '2-digit' });
 }
 
-function syncBackButton() {
-  if (!tg.BackButton) return;
-  const inMessages = document.getElementById('view-messages').classList.contains('active');
-  if (inMessages) {
-    tg.BackButton.show();
-  } else {
-    tg.BackButton.hide();
-  }
+function currentView() {
+  if (document.getElementById('view-messages').classList.contains('active')) return 'messages';
+  if (document.getElementById('view-chats').classList.contains('active')) return 'chats';
+  return 'owners';
 }
 
 function switchView(name) {
   document.querySelectorAll('.view').forEach(v => v.classList.remove('active'));
   document.getElementById('view-' + name).classList.add('active');
-  syncBackButton();
+  if (tg.BackButton) {
+    if (name === 'owners') tg.BackButton.hide();
+    else tg.BackButton.show();
+  }
+}
+
+function goBack() {
+  const v = currentView();
+  if (v === 'messages') {
+    switchView('chats');
+  } else if (v === 'chats') {
+    currentOwner = null;
+    switchView('owners');
+    loadOwners();
+  } else {
+    if (tg.BackButton) tg.BackButton.hide();
+  }
 }
 
 function errorText(err) {
@@ -60,71 +73,85 @@ function errorText(err) {
   return 'Ошибка: ' + err;
 }
 
-function renderProfile(p) {
-  const card = document.getElementById('profile-card');
-  if (!p) { card.innerHTML = ''; return; }
-  const initial = (p.name || '?').trim().charAt(0) || '?';
-  const username = p.username ? '@' + p.username : 'ID ' + p.id;
-  card.innerHTML = `
-    <div class="avatar">${escapeHtml(initial)}</div>
-    <div class="profile-info">
-      <div class="profile-name">${escapeHtml(p.name)}</div>
-      <div class="profile-username">${escapeHtml(username)}</div>
-      <div class="profile-stats">${p.chats} чатов · ${p.messages} сообщений</div>
-    </div>
-  `;
-}
-
-async function loadProfile() {
+async function loadOwners() {
+  const list = document.getElementById('owners-list');
+  list.innerHTML = '<div class="empty">Загрузка…</div>';
   try {
-    const data = await api('/api/me');
+    const data = await api('/api/owners');
     if (data.error) {
-      renderProfile(null);
+      list.innerHTML = `<div class="empty">${escapeHtml(errorText(data.error))}</div>`;
       return;
     }
-    renderProfile(data.profile);
+    if (!data.owners || data.owners.length === 0) {
+      list.innerHTML = '<div class="empty">Пока никто не подключил бота.</div>';
+      return;
+    }
+    list.innerHTML = '';
+    data.owners.forEach(o => {
+      const div = document.createElement('div');
+      div.className = 'card';
+      const initial = (o.name || '?').trim().charAt(0) || '?';
+      const uname = o.username ? '@' + o.username : 'ID ' + o.owner_id;
+      div.innerHTML = `
+        <div class="avatar">${escapeHtml(initial)}</div>
+        <div class="card-info">
+          <div class="card-title">${escapeHtml(o.name)} <span class="username">${escapeHtml(uname)}</span></div>
+          <div class="card-meta">${o.chats} чатов · ${o.messages} сообщений · ${formatDate(o.last_seen)}</div>
+        </div>
+      `;
+      div.onclick = () => openOwner(o);
+      list.appendChild(div);
+    });
   } catch (e) {
-    renderProfile(null);
+    list.innerHTML = '<div class="empty">Ошибка: ' + escapeHtml(e.message) + '</div>';
   }
 }
 
-async function loadChats() {
+async function openOwner(owner) {
+  currentOwner = owner;
+  const uname = owner.username ? ' @' + owner.username : ' · ID ' + owner.owner_id;
+  document.getElementById('owner-title').textContent = owner.name + uname;
+  switchView('chats');
+  await loadChats(owner.owner_id);
+}
+
+async function loadChats(ownerId) {
   const list = document.getElementById('chats-list');
   list.innerHTML = '<div class="empty">Загрузка…</div>';
   try {
-    const data = await api('/api/chats');
+    const data = await api('/api/chats', { owner_id: ownerId });
     if (data.error) {
       list.innerHTML = `<div class="empty">${escapeHtml(errorText(data.error))}</div>`;
       return;
     }
     if (!data.chats || data.chats.length === 0) {
-      list.innerHTML = '<div class="empty">Пока нет чатов, где подключён бот.</div>';
+      list.innerHTML = '<div class="empty">У этого пользователя пока нет переписок.</div>';
       return;
     }
     list.innerHTML = '';
     data.chats.forEach(c => {
       const div = document.createElement('div');
-      div.className = 'chat';
-      const uname = c.partner_username ? `@${c.partner_username}` : '';
-      const idBadge = !c.partner_username ? `ID ${c.chat_id}` : '';
+      div.className = 'card';
+      const initial = (c.partner_name || '?').trim().charAt(0) || '?';
+      const uname = c.partner_username ? '@' + c.partner_username : 'ID ' + c.chat_id;
       div.innerHTML = `
-        <div class="chat-name">${escapeHtml(c.partner_name)}
-          ${uname ? `<span class="chat-username">${escapeHtml(uname)}</span>` : ''}
-          ${idBadge ? `<span class="chat-username">${escapeHtml(idBadge)}</span>` : ''}
+        <div class="avatar">${escapeHtml(initial)}</div>
+        <div class="card-info">
+          <div class="card-title">${escapeHtml(c.partner_name)} <span class="username">${escapeHtml(uname)}</span></div>
+          <div class="card-sub">${escapeHtml(c.last_text || '…')}</div>
+          <div class="card-meta">${c.count} сообщений · ${formatDate(c.last_seen)}</div>
         </div>
-        <div class="chat-last">${escapeHtml(c.last_text || '…')}</div>
-        <div class="chat-meta">${c.count} сообщений · ${formatDate(c.last_seen)}</div>
       `;
       div.onclick = () => openChat(c);
       list.appendChild(div);
     });
   } catch (e) {
-    list.innerHTML = '<div class="empty">' + escapeHtml(e.message) + '</div>';
+    list.innerHTML = '<div class="empty">Ошибка: ' + escapeHtml(e.message) + '</div>';
   }
 }
 
 async function openChat(chat) {
-  currentChatId = chat.chat_id;
+  currentChat = chat;
   currentOffset = 0;
   const uname = chat.partner_username ? ' @' + chat.partner_username : ' · ID ' + chat.chat_id;
   document.getElementById('chat-title').textContent = chat.partner_name + uname;
@@ -133,20 +160,11 @@ async function openChat(chat) {
   await loadMessages(true);
 }
 
-function goBackToChats() {
-  currentChatId = null;
-  currentOffset = 0;
-  document.getElementById('messages-list').innerHTML = '';
-  switchView('chats');
-  loadProfile();
-  loadChats();
-}
-
 async function loadMessages(firstTime) {
   const list = document.getElementById('messages-list');
   if (firstTime) list.innerHTML = '<div class="empty">Загрузка…</div>';
   try {
-    const data = await api('/api/messages', { chat_id: currentChatId, limit: PAGE, offset: currentOffset });
+    const data = await api('/api/messages', { chat_id: currentChat.chat_id, limit: PAGE, offset: currentOffset });
     if (data.error) {
       list.innerHTML = `<div class="empty">${escapeHtml(errorText(data.error))}</div>`;
       return;
@@ -166,27 +184,18 @@ async function loadMessages(firstTime) {
       div.className = 'message ' + (m.from_id === myId ? 'mine' : 'theirs');
       const mediaLabel = (m.media_type && !['text', 'other'].includes(m.media_type))
         ? `<span class="media">[${escapeHtml(m.media_type)}]</span>` : '';
-      const fromUser = m.from_username
-        ? ' @' + m.from_username
-        : (m.from_id ? ' · ID ' + m.from_id : '');
+      const fromUser = m.from_username ? ' @' + m.from_username : ' · ID ' + m.from_id;
       div.innerHTML = `
         <div class="from">${escapeHtml(m.from_name || '')}${escapeHtml(fromUser)}</div>
         <div>${escapeHtml(m.text || '')}${mediaLabel ? ' ' + mediaLabel : ''}</div>
         <div class="time">${formatTime(m.date)}</div>
       `;
-      if (firstTime) {
-        list.appendChild(div);
-      } else {
-        list.insertBefore(div, list.firstChild);
-      }
+      if (firstTime) list.appendChild(div);
+      else list.insertBefore(div, list.firstChild);
     });
     currentOffset += data.messages.length;
-    if (data.messages.length >= PAGE) {
-      addLoadMore();
-    }
-    if (firstTime) {
-      window.scrollTo(0, document.body.scrollHeight);
-    }
+    if (data.messages.length >= PAGE) addLoadMore();
+    if (firstTime) window.scrollTo(0, document.body.scrollHeight);
   } catch (e) {
     list.innerHTML = '<div class="empty">Ошибка: ' + escapeHtml(e.message) + '</div>';
   }
@@ -207,12 +216,8 @@ function addLoadMore() {
   }
 }
 
-document.getElementById('btn-back').onclick = goBackToChats;
+document.getElementById('btn-back-chats').onclick = goBack;
+document.getElementById('btn-back-messages').onclick = goBack;
+if (tg.BackButton) tg.BackButton.onClick(goBack);
 
-if (tg.BackButton) {
-  tg.BackButton.onClick(goBackToChats);
-  tg.BackButton.hide();
-}
-
-loadProfile();
-loadChats();
+loadOwners();
