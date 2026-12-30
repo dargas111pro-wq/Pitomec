@@ -3,7 +3,6 @@ tg.ready();
 tg.expand();
 
 const initData = tg.initData;
-const myId = (tg.initDataUnsafe && tg.initDataUnsafe.user && tg.initDataUnsafe.user.id) || 0;
 const PAGE = 200;
 
 let currentOwner = null;
@@ -179,9 +178,10 @@ async function loadMessages(firstTime) {
       return;
     }
     const msgs = [...data.messages].reverse();
+    const ownerId = currentOwner ? currentOwner.owner_id : 0;
     msgs.forEach(m => {
       const div = document.createElement('div');
-      div.className = 'message ' + (m.from_id === myId ? 'mine' : 'theirs');
+      div.className = 'message ' + (m.from_id === ownerId ? 'mine' : 'theirs');
       const mediaLabel = (m.media_type && !['text', 'other'].includes(m.media_type))
         ? `<span class="media">[${escapeHtml(m.media_type)}]</span>` : '';
       const fromUser = m.from_username ? ' @' + m.from_username : ' · ID ' + m.from_id;
