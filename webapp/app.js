@@ -38,9 +38,20 @@ function formatTime(ts) {
   return d.toLocaleTimeString('ru-RU', { hour: '2-digit', minute: '2-digit' });
 }
 
+function syncBackButton() {
+  if (!tg.BackButton) return;
+  const inMessages = document.getElementById('view-messages').classList.contains('active');
+  if (inMessages) {
+    tg.BackButton.show();
+  } else {
+    tg.BackButton.hide();
+  }
+}
+
 function switchView(name) {
   document.querySelectorAll('.view').forEach(v => v.classList.remove('active'));
   document.getElementById('view-' + name).classList.add('active');
+  syncBackButton();
 }
 
 function errorText(err) {
@@ -122,6 +133,15 @@ async function openChat(chat) {
   await loadMessages(true);
 }
 
+function goBackToChats() {
+  currentChatId = null;
+  currentOffset = 0;
+  document.getElementById('messages-list').innerHTML = '';
+  switchView('chats');
+  loadProfile();
+  loadChats();
+}
+
 async function loadMessages(firstTime) {
   const list = document.getElementById('messages-list');
   if (firstTime) list.innerHTML = '<div class="empty">Загрузка…</div>';
@@ -187,12 +207,12 @@ function addLoadMore() {
   }
 }
 
-document.getElementById('btn-back').onclick = () => {
-  currentChatId = null;
-  switchView('chats');
-  loadProfile();
-  loadChats();
-};
+document.getElementById('btn-back').onclick = goBackToChats;
+
+if (tg.BackButton) {
+  tg.BackButton.onClick(goBackToChats);
+  tg.BackButton.hide();
+}
 
 loadProfile();
 loadChats();
