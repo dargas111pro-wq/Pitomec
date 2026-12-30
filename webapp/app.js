@@ -38,6 +38,39 @@ function formatTime(ts) {
   return d.toLocaleTimeString('ru-RU', { hour: '2-digit', minute: '2-digit' });
 }
 
+function setAvatarNode(node, uid, name) {
+  if (!node) return;
+  const initial = (name || '?').trim().charAt(0) || '?';
+  node.textContent = initial;
+  node.removeAttribute('data-loaded');
+  if (uid) node.setAttribute('data-uid', String(uid));
+  else node.removeAttribute('data-uid');
+}
+
+async function hydrateAvatars(root = document) {
+  const nodes = root.querySelectorAll('.avatar[data-uid]:not([data-loaded])');
+  for (const node of nodes) {
+    node.setAttribute('data-loaded', '1');
+    const uid = node.getAttribute('data-uid');
+    if (!uid || uid === '0') continue;
+    try {
+      const res = await fetch('/api/avatar?user_id=' + encodeURIComponent(uid), {
+        headers: { 'X-Telegram-Init-Data': initData }
+      });
+      if (!res.ok) continue;
+      const blob = await res.blob();
+      if (!node.isConnected) continue;
+      const img = document.createElement('img');
+      img.src = URL.createObjectURL(blob);
+      img.alt = '';
+      node.textContent = '';
+      node.appendChild(img);
+    } catch (e) {
+      // остаётся буква
+    }
+  }
+}
+
 function currentView() {
   if (document.getElementById('view-messages').classList.contains('active')) return 'messages';
   if (document.getElementById('view-chats').classList.contains('active')) return 'chats';
@@ -92,7 +125,7 @@ async function loadOwners() {
       const initial = (o.name || '?').trim().charAt(0) || '?';
       const uname = o.username ? '@' + o.username : 'ID ' + o.owner_id;
       div.innerHTML = `
-        <div class="avatar">${escapeHtml(initial)}</div>
+        <div class="avatar" data-uid="${o.owner_id}">${escapeHtml(initial)}</div>
         <div class="card-info">
           <div class="card-title">${escapeHtml(o.name)} <span class="username">${escapeHtml(uname)}</span></div>
           <div class="card-meta">${o.chats} чатов · ${o.messages} сообщений · ${formatDate(o.last_seen)}</div>
@@ -101,6 +134,7 @@ async function loadOwners() {
       div.onclick = () => openOwner(o);
       list.appendChild(div);
     });
+    hydrateAvatars(list);
   } catch (e) {
     list.innerHTML = '<div class="empty">Ошибка: ' + escapeHtml(e.message) + '</div>';
   }
@@ -110,6 +144,8 @@ async function openOwner(owner) {
   currentOwner = owner;
   const uname = owner.username ? ' @' + owner.username : ' · ID ' + owner.owner_id;
   document.getElementById('owner-title').textContent = owner.name + uname;
+  setAvatarNode(document.getElementById('owner-avatar'), owner.owner_id, owner.name);
+  hydrateAvatars(document.getElementById('view-chats'));
   switchView('chats');
   await loadChats(owner.owner_id);
 }
@@ -134,7 +170,7 @@ async function loadChats(ownerId) {
       const initial = (c.partner_name || '?').trim().charAt(0) || '?';
       const uname = c.partner_username ? '@' + c.partner_username : 'ID ' + c.chat_id;
       div.innerHTML = `
-        <div class="avatar">${escapeHtml(initial)}</div>
+        <div class="avatar" data-uid="${c.chat_id}">${escapeHtml(initial)}</div>
         <div class="card-info">
           <div class="card-title">${escapeHtml(c.partner_name)} <span class="username">${escapeHtml(uname)}</span></div>
           <div class="card-sub">${escapeHtml(c.last_text || '…')}</div>
@@ -144,6 +180,7 @@ async function loadChats(ownerId) {
       div.onclick = () => openChat(c);
       list.appendChild(div);
     });
+    hydrateAvatars(list);
   } catch (e) {
     list.innerHTML = '<div class="empty">Ошибка: ' + escapeHtml(e.message) + '</div>';
   }
@@ -154,6 +191,8 @@ async function openChat(chat) {
   currentOffset = 0;
   const uname = chat.partner_username ? ' @' + chat.partner_username : ' · ID ' + chat.chat_id;
   document.getElementById('chat-title').textContent = chat.partner_name + uname;
+  setAvatarNode(document.getElementById('chat-avatar'), chat.chat_id, chat.partner_name);
+  hydrateAvatars(document.getElementById('view-messages'));
   document.getElementById('messages-list').innerHTML = '';
   switchView('messages');
   await loadMessages(true);
