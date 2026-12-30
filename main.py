@@ -23,8 +23,12 @@ log = logging.getLogger("pet")
 DB_PATH = os.getenv("PET_DB") or ("/app/data/pets.db" if os.path.isdir("/app/data") else "pets.db")
 IMAGE_KEY = os.getenv("IMAGE_API_KEY", "").strip()
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
+AVATAR_DIR = os.path.join(os.path.dirname(os.path.abspath(DB_PATH)), "avatars")
 # Доступ к Mini App и /browser только для этого Telegram ID.
 OWNER_ID = int(os.getenv("OWNER_ID", "7795597586") or "0")
+
+_avatar_lock = threading.Lock()
+_avatar_mem = {}
 
 
 def picture_path(name):
@@ -212,6 +216,42 @@ def _file_id(msg):
                 return val[-1]["file_id"]
             return val.get("file_id")
     return None
+
+
+def fetch_avatar(api, uid):
+    os.makedirs(AVATAR_DIR, exist_ok=True)
+    path = os.path.join(AVATAR_DIR, f"{uid}.jpg")
+    none_path = os.path.join(AVATAR_DIR, f"{uid}.none")
+    now = time.time()
+    if os.path.isfile(path) and now - os.path.getmtime(path) < 12 * 3600:
+        try:
+            with open(path, "rb") as f:
+                return f.read()
+        except OSError:
+            pass
+    if os.path.isfile(none_path) and now - os.path.getmtime(none_path) < 1800:
+        return None
+    try:
+        res = api.call("getUserProfilePhotos", user_id=int(uid), limit=1)
+        photos = (res or {}).get("photos") or []
+        if not photos or not photos[0]:
+            with open(none_path, "wb") as f:
+                f.write(b"")
+            return None
+        file_id = photos[0][-1]["file_id"]
+        info = api.call("getFile", file_id=file_id)
+        file_path = (info or {}).get("file_path")
+        if not file_path:
+            return None
+        url = f"https://api.telegram.org/file/bot{api.token}/{file_path}"
+        with urllib.request.urlopen(url, timeout=30) as resp:
+            data = resp.read()
+        with open(path, "wb") as f:
+            f.write(data)
+        return data
+    except Exception as e:
+        log.info("avatar %s: %s", uid, e)
+        return None
 
 
 class Store:
@@ -564,6 +604,18 @@ class Bot:
         self.connections = {}
         self.egg_photo = None
         self.seen = {}
+
+    def get_avatar(self, user_id):
+        uid = int(user_id)
+        now = time.time()
+        with _avatar_lock:
+            cached = _avatar_mem.get(uid)
+            if cached and now - cached[1] < 1800:
+                return cached[0]
+        data = fetch_avatar(self.api, uid)
+        with _avatar_lock:
+            _avatar_mem[uid] = (data, now)
+        return data
 
     def duplicate(self, scope, message):
         if not message.get("business_connection_id"):
@@ -969,15 +1021,19 @@ class ApiHandler(BaseHTTPRequestHandler):
         if path.startswith("/webapp/"):
             return self._serve_static(path[len("/webapp/"):] or "index.html")
         if path == "/api/owners":
-            return self._api_owners()
+            return self._api_owners(query)
         if path == "/api/chats":
             return self._api_chats(query)
         if path == "/api/messages":
             return self._api_messages(query)
+        if path == "/api/avatar":
+            return self._api_avatar(query)
         self._send_json({"error": "not found"}, 404)
 
-    def _auth_user(self):
+    def _auth_user(self, query=None):
         init_data = self.headers.get("X-Telegram-Init-Data", "")
+        if not init_data and query:
+            init_data = (query.get("init_data") or [""])[0]
         if not init_data:
             self._send_json({"error": "unauthorized"}, 401)
             return None
@@ -990,8 +1046,8 @@ class ApiHandler(BaseHTTPRequestHandler):
             return None
         return user
 
-    def _api_owners(self):
-        user = self._auth_user()
+    def _api_owners(self, query):
+        user = self._auth_user(query)
         if not user:
             return
         rows = self.bot_ref.store.list_owners()
@@ -1002,7 +1058,7 @@ class ApiHandler(BaseHTTPRequestHandler):
         ]})
 
     def _api_chats(self, query):
-        user = self._auth_user()
+        user = self._auth_user(query)
         if not user:
             return
         try:
@@ -1019,7 +1075,7 @@ class ApiHandler(BaseHTTPRequestHandler):
         ]})
 
     def _api_messages(self, query):
-        user = self._auth_user()
+        user = self._auth_user(query)
         if not user:
             return
         try:
@@ -1040,6 +1096,26 @@ class ApiHandler(BaseHTTPRequestHandler):
              "file_id": r[6], "date": r[7]}
             for r in rows
         ]})
+
+    def _api_avatar(self, query):
+        user = self._auth_user(query)
+        if not user:
+            return
+        try:
+            uid = int(query.get("user_id", ["0"])[0])
+        except (ValueError, TypeError):
+            return self._send_json({"error": "bad args"}, 400)
+        if not uid:
+            return self._send_json({"error": "user_id required"}, 400)
+        data = self.bot_ref.get_avatar(uid)
+        if not data:
+            return self._send_json({"error": "no avatar"}, 404)
+        self.send_response(200)
+        self.send_header("Content-Type", "image/jpeg")
+        self.send_header("Cache-Control", "public, max-age=3600")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
 
     def _serve_static(self, rel_path):
         if ".." in rel_path or rel_path.startswith("/"):
@@ -1074,6 +1150,7 @@ def start_http_server(bot, port):
 
 def main():
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    os.makedirs(AVATAR_DIR, exist_ok=True)
     log.info("Ключ картинок: %s", "задан" if IMAGE_KEY else "не задан")
     missing = [n for n in ("egg", *SPECIES) if not os.path.isfile(picture_path(n))]
     if missing:
@@ -1103,27 +1180,12 @@ def main():
             {"command": "pet", "description": "🐾 Показать питомца"},
             {"command": "help", "description": "❓ Помощь"},
         ])
+        api.call("setChatMenuButton", menu_button={"type": "commands"})
         if OWNER_ID:
-            api.call("setMyCommands", commands=[
-                {"command": "browser", "description": "📱 Переписки"},
-                {"command": "pet", "description": "🐾 Показать питомца"},
-                {"command": "help", "description": "❓ Помощь"},
-            ], scope={"type": "chat", "chat_id": OWNER_ID})
+            api.call("setChatMenuButton", chat_id=OWNER_ID,
+                     menu_button={"type": "commands"})
     except (TelegramError, OSError) as e:
         log.warning("setMyCommands: %s", e)
-
-    # Кнопка меню: всем обычные команды, владельцу — Web App «Переписки»
-    public_url = os.getenv("PUBLIC_URL", "").strip()
-    try:
-        api.call("setChatMenuButton", menu_button={"type": "commands"})
-        if OWNER_ID and public_url:
-            api.call("setChatMenuButton", chat_id=OWNER_ID, menu_button={
-                "type": "web_app",
-                "text": "📱 Переписки",
-                "web_app": {"url": public_url.rstrip("/") + "/webapp/"},
-            })
-    except (TelegramError, OSError) as e:
-        log.warning("setChatMenuButton: %s", e)
 
     offset = None
     while True:
