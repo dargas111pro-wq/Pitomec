@@ -809,7 +809,7 @@ class Bot:
 def verify_init_data(init_data: str, bot_token: str):
     """Проверка initData Mini App по HMAC-SHA256. Возвращает dict user или None."""
     try:
-                params = dict(urllib.parse.parse_qsl(init_data, keep_blank_values=True))
+        params = dict(urllib.parse.parse_qsl(init_data, keep_blank_values=True))
         hash_val = params.pop("hash", None)
         if not hash_val:
             return None
@@ -821,8 +821,6 @@ def verify_init_data(init_data: str, bot_token: str):
         return json.loads(params.get("user", "{}"))
     except Exception:
         return None
-
-
 class ApiHandler(BaseHTTPRequestHandler):
     bot_ref = None  # Bot
 
