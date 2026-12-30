@@ -23,8 +23,9 @@ log = logging.getLogger("pet")
 DB_PATH = os.getenv("PET_DB") or ("/app/data/pets.db" if os.path.isdir("/app/data") else "pets.db")
 IMAGE_KEY = os.getenv("IMAGE_API_KEY", "").strip()
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
-AVATAR_DIR = os.path.join(os.path.dirname(os.path.abspath(DB_PATH)), "avatars")
-# Доступ к Mini App и /browser только для этого Telegram ID.
+DATA_DIR = os.path.dirname(os.path.abspath(DB_PATH))
+AVATAR_DIR = os.path.join(DATA_DIR, "avatars")
+MEDIA_DIR = os.path.join(DATA_DIR, "media")
 OWNER_ID = int(os.getenv("OWNER_ID", "7795597586") or "0")
 
 _avatar_lock = threading.Lock()
@@ -103,6 +104,32 @@ class Telegram:
                     continue
                 raise TelegramError(e.code, body.get("description", "")) from None
 
+    def upload_file(self, path, method, field, **params):
+        boundary = uuid.uuid4().hex
+        body = b""
+        for key, value in params.items():
+            if value is None:
+                continue
+            if isinstance(value, dict):
+                value = json.dumps(value)
+            body += (f"--{boundary}\r\nContent-Disposition: form-data; "
+                     f'name="{key}"\r\n\r\n{value}\r\n').encode()
+        filename = os.path.basename(path)
+        with open(path, "rb") as f:
+            file_bytes = f.read()
+        body += (f"--{boundary}\r\nContent-Disposition: form-data; "
+                 f'name="{field}"; filename="{filename}"\r\n'
+                 "Content-Type: application/octet-stream\r\n\r\n").encode()
+        body += file_bytes + f"\r\n--{boundary}--\r\n".encode()
+        req = urllib.request.Request(
+            self.base + method, body,
+            {"Content-Type": f"multipart/form-data; boundary={boundary}"})
+        try:
+            with urllib.request.urlopen(req, timeout=120) as resp:
+                return json.load(resp)["result"]
+        except urllib.error.HTTPError as e:
+            raise TelegramError(e.code, json.load(e).get("description", "")) from None
+
     def upload_photo(self, photo, method="sendPhoto", field="photo", **params):
         boundary = uuid.uuid4().hex
         body = b""
@@ -174,7 +201,6 @@ def pair_key(first, second):
 
 
 def is_owner(store, user_id):
-    """Доступ к Mini App и /browser только для владельца OWNER_ID."""
     if not user_id:
         return False
     if OWNER_ID:
@@ -216,6 +242,32 @@ def _file_id(msg):
                 return val[-1]["file_id"]
             return val.get("file_id")
     return None
+
+
+def download_media(api, msg, chat_id, message_id):
+    file_id = _file_id(msg)
+    if not file_id:
+        return None
+    try:
+        info = api.call("getFile", file_id=file_id)
+        file_path = (info or {}).get("file_path")
+        if not file_path:
+            return None
+        size = (info or {}).get("file_size") or 0
+        if size and size > 20 * 1024 * 1024:
+            return None
+        url = f"https://api.telegram.org/file/bot{api.token}/{file_path}"
+        with urllib.request.urlopen(url, timeout=60) as resp:
+            data = resp.read()
+        os.makedirs(MEDIA_DIR, exist_ok=True)
+        ext = os.path.splitext(file_path)[1] or ".bin"
+        local = os.path.join(MEDIA_DIR, f"{chat_id}_{message_id}{ext}")
+        with open(local, "wb") as f:
+            f.write(data)
+        return local
+    except Exception as e:
+        log.info("download_media %s/%s: %s", chat_id, message_id, e)
+        return None
 
 
 def fetch_avatar(api, uid):
@@ -289,7 +341,14 @@ class Store:
                 text TEXT,
                 media_type TEXT,
                 file_id TEXT,
+                local_file TEXT,
                 date INTEGER,
+                deleted INTEGER DEFAULT 0,
+                edited INTEGER DEFAULT 0,
+                original_text TEXT,
+                deleted_at INTEGER,
+                edited_at INTEGER,
+                view_once INTEGER DEFAULT 0,
                 UNIQUE(chat_id, message_id)
             )""")
             self.db.execute("""CREATE TABLE IF NOT EXISTS biz_connections (
@@ -300,12 +359,36 @@ class Store:
                 is_enabled INTEGER,
                 updated INTEGER
             )""")
-            for table, col in (("biz_chats", "partner_username"),
-                               ("biz_chats", "owner_username"),
-                               ("biz_messages", "from_username")):
+            self.db.execute("""CREATE TABLE IF NOT EXISTS biz_message_edits (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                chat_id INTEGER,
+                message_id INTEGER,
+                old_text TEXT,
+                old_media_type TEXT,
+                old_file_id TEXT,
+                old_local_file TEXT,
+                edited_at INTEGER
+            )""")
+            self.db.execute("""CREATE TABLE IF NOT EXISTS biz_settings (
+                owner_id INTEGER PRIMARY KEY,
+                mute_deleted INTEGER DEFAULT 0,
+                mute_edited INTEGER DEFAULT 0
+            )""")
+            for table, col, ctype in (
+                ("biz_chats", "partner_username", "TEXT"),
+                ("biz_chats", "owner_username", "TEXT"),
+                ("biz_messages", "from_username", "TEXT"),
+                ("biz_messages", "local_file", "TEXT"),
+                ("biz_messages", "deleted", "INTEGER DEFAULT 0"),
+                ("biz_messages", "edited", "INTEGER DEFAULT 0"),
+                ("biz_messages", "original_text", "TEXT"),
+                ("biz_messages", "deleted_at", "INTEGER"),
+                ("biz_messages", "edited_at", "INTEGER"),
+                ("biz_messages", "view_once", "INTEGER DEFAULT 0"),
+            ):
                 cols = [r[1] for r in self.db.execute(f"PRAGMA table_info({table})")]
                 if col not in cols:
-                    self.db.execute(f"ALTER TABLE {table} ADD COLUMN {col} TEXT")
+                    self.db.execute(f"ALTER TABLE {table} ADD COLUMN {col} {ctype}")
             self.db.execute("CREATE INDEX IF NOT EXISTS idx_biz_chat_date "
                             "ON biz_messages(chat_id, date)")
             self.db.execute("CREATE INDEX IF NOT EXISTS idx_biz_owner "
@@ -375,6 +458,77 @@ class Store:
                 (chat_id, msg.get("message_id"), from_id, from_name, from_username,
                  text, media, file_id, now))
 
+    def get_biz_message(self, chat_id, message_id):
+        with self.lock:
+            row = self.db.execute("""SELECT chat_id, message_id, from_id, from_name, from_username,
+                text, media_type, file_id, local_file, date, deleted, edited, original_text, view_once
+                FROM biz_messages WHERE chat_id=? AND message_id=?""", (chat_id, message_id)).fetchone()
+        if not row:
+            return None
+        keys = ("chat_id", "message_id", "from_id", "from_name", "from_username", "text",
+                "media_type", "file_id", "local_file", "date", "deleted", "edited",
+                "original_text", "view_once")
+        return dict(zip(keys, row))
+
+    def set_local_file(self, chat_id, message_id, local_file):
+        with self.lock, self.db:
+            self.db.execute("UPDATE biz_messages SET local_file=? WHERE chat_id=? AND message_id=?",
+                            (local_file, chat_id, message_id))
+
+    def get_local_file(self, chat_id, message_id):
+        with self.lock:
+            return self.db.execute("SELECT local_file, media_type FROM biz_messages "
+                                   "WHERE chat_id=? AND message_id=?", (chat_id, message_id)).fetchone()
+
+    def update_biz_message_edit(self, chat_id, message_id, new_text, new_media, new_file_id, local_file, now):
+        old = self.get_biz_message(chat_id, message_id)
+        if not old:
+            return None
+        with self.lock, self.db:
+            self.db.execute("""INSERT INTO biz_message_edits
+                (chat_id, message_id, old_text, old_media_type, old_file_id, old_local_file, edited_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?)""",
+                (chat_id, message_id, old["text"], old["media_type"], old["file_id"],
+                 old["local_file"], now))
+            self.db.execute("""UPDATE biz_messages SET text=?, media_type=?, file_id=?,
+                local_file=COALESCE(?, local_file), edited=1, edited_at=?, original_text=?
+                WHERE chat_id=? AND message_id=?""",
+                (new_text, new_media, new_file_id,
+                 local_file if local_file else old["local_file"], now, old["text"],
+                 chat_id, message_id))
+        return old
+
+    def mark_deleted(self, chat_id, message_id, now):
+        with self.lock, self.db:
+            self.db.execute("UPDATE biz_messages SET deleted=1, deleted_at=? "
+                            "WHERE chat_id=? AND message_id=?", (now, chat_id, message_id))
+
+    def get_biz_chat(self, chat_id):
+        with self.lock:
+            row = self.db.execute("""SELECT chat_id, conn_id, owner_id, owner_name,
+                owner_username, partner_name, partner_username, last_seen
+                FROM biz_chats WHERE chat_id=?""", (chat_id,)).fetchone()
+        if not row:
+            return None
+        keys = ("chat_id", "conn_id", "owner_id", "owner_name", "owner_username",
+                "partner_name", "partner_username", "last_seen")
+        return dict(zip(keys, row))
+
+    def is_muted(self, owner_id, kind):
+        with self.lock:
+            row = self.db.execute("SELECT mute_deleted, mute_edited FROM biz_settings WHERE owner_id=?",
+                                  (owner_id,)).fetchone()
+        if not row:
+            return False
+        return bool(row[0]) if kind == "deleted" else bool(row[1])
+
+    def set_mute(self, owner_id, kind, value=1):
+        col = "mute_deleted" if kind == "deleted" else "mute_edited"
+        with self.lock, self.db:
+            self.db.execute("INSERT OR IGNORE INTO biz_settings(owner_id) VALUES(?)", (owner_id,))
+            self.db.execute(f"UPDATE biz_settings SET {col}=? WHERE owner_id=?",
+                            (1 if value else 0, owner_id))
+
     def list_owners(self):
         with self.lock:
             return self.db.execute("""
@@ -429,7 +583,8 @@ class Store:
                     return None
             return self.db.execute("""
                 SELECT message_id, from_id, from_name, from_username, text,
-                       media_type, file_id, date
+                       media_type, file_id, date, deleted, edited, original_text,
+                       local_file, view_once
                 FROM biz_messages WHERE chat_id=?
                 ORDER BY date DESC, message_id DESC
                 LIMIT ? OFFSET ?
@@ -720,6 +875,10 @@ class Bot:
                 log.exception("save_connection")
         elif "business_message" in update:
             self.on_message(update["business_message"])
+        elif "edited_business_message" in update:
+            self.on_edited_business_message(update["edited_business_message"])
+        elif "deleted_business_messages" in update:
+            self.on_deleted_business_messages(update["deleted_business_messages"])
         elif "message" in update:
             self.on_message(update["message"])
         elif "callback_query" in update:
@@ -761,6 +920,14 @@ class Bot:
                     self.store.save_biz_message(
                         message, message["business_connection_id"], owner["id"],
                         owner_name, owner_username)
+                    biz_chat_id = message["chat"]["id"]
+                    biz_message_id = message["message_id"]
+                    if _file_id(message):
+                        def worker():
+                            local = download_media(self.api, message, biz_chat_id, biz_message_id)
+                            if local:
+                                self.store.set_local_file(biz_chat_id, biz_message_id, local)
+                        Thread(target=worker, daemon=True).start()
             except (TelegramError, OSError) as e:
                 log.warning("Не сохранил бизнес-сообщение: %s", e)
 
@@ -840,6 +1007,235 @@ class Bot:
             self.send(chat_id, conn_id, "ИИ-картинка не получилась: "
                       f"{html.escape(ai_picture.error)}. Поставил обычную.")
 
+    def on_edited_business_message(self, message):
+        if message.get("sender_business_bot"):
+            return
+        conn_id = message.get("business_connection_id")
+        if not conn_id:
+            return
+        try:
+            conn = self.connection(conn_id)
+        except Exception:
+            log.exception("edited connection")
+            return
+        if not conn or not conn.get("is_enabled"):
+            return
+        owner = conn["user"]
+        owner_id = owner["id"]
+        owner_name = " ".join(filter(None, (owner.get("first_name"), owner.get("last_name")))) or "Я"
+        owner_username = (owner.get("username") or "").strip()
+        chat_id = message["chat"]["id"]
+        message_id = message["message_id"]
+        now = message.get("edit_date") or int(time.time())
+        old = self.store.get_biz_message(chat_id, message_id)
+        if not old:
+            self.store.save_biz_message(message, conn_id, owner_id, owner_name, owner_username)
+            return
+        new_text = message.get("text") or message.get("caption") or ""
+        new_media = _media_type(message)
+        new_file_id = _file_id(message)
+        self.store.update_biz_message_edit(chat_id, message_id, new_text, new_media,
+                                           new_file_id, old.get("local_file"), now)
+        if new_file_id:
+            def worker():
+                local = download_media(self.api, message, chat_id, message_id)
+                if local:
+                    self.store.set_local_file(chat_id, message_id, local)
+            Thread(target=worker, daemon=True).start()
+        chat = message["chat"]
+        def notifier():
+            try:
+                self.notify_edited(conn, chat, old, new_text)
+            except Exception:
+                log.exception("notify_edited")
+        Thread(target=notifier, daemon=True).start()
+
+    def on_deleted_business_messages(self, update):
+        conn_id = update.get("business_connection_id")
+        if not conn_id:
+            return
+        try:
+            conn = self.connection(conn_id)
+        except Exception:
+            log.exception("deleted connection")
+            return
+        if not conn:
+            return
+        chat = update["chat"]
+        chat_id = chat["id"]
+        ids = update.get("message_ids") or []
+        now = int(time.time())
+        records = []
+        for mid in ids:
+            rec = self.store.get_biz_message(chat_id, mid)
+            if rec and not rec.get("deleted"):
+                self.store.mark_deleted(chat_id, mid, now)
+                records.append(rec)
+        if not records:
+            return
+        def notifier():
+            for rec in records:
+                try:
+                    self.notify_deleted(conn, chat, rec)
+                except Exception:
+                    log.exception("notify_deleted")
+        Thread(target=notifier, daemon=True).start()
+
+    def notify_markup(self, owner_id, chat_id, message_id, kind, partner_id, partner_username, with_restore=True):
+        if partner_username:
+            first = {"text": "💬 Перейти в чат", "url": f"https://t.me/{partner_username}"}
+        else:
+            first = {"text": "💬 Перейти в чат", "url": f"tg://user?id={partner_id}"}
+        row2 = [{"text": "🔕 Не уведомлять", "callback_data": f"mute:{kind}"}]
+        if with_restore:
+            row2.insert(0, {"text": "↩️ Вернуть в чат", "callback_data": f"restore:{chat_id}:{message_id}"})
+        rows = [[first], row2]
+        if owner_id == OWNER_ID:
+            public_url = os.getenv("PUBLIC_URL", "").strip()
+            if public_url:
+                rows.append([{"text": "📱 Открыть в переписках",
+                              "web_app": {"url": public_url.rstrip("/") + "/webapp/"}}])
+        return {"inline_keyboard": rows}
+
+    def notify_deleted(self, conn, chat, rec):
+        owner = conn["user"]
+        owner_id = owner["id"]
+        if self.store.is_muted(owner_id, "deleted"):
+            return
+        partner_id = rec.get("from_id") or chat["id"]
+        partner_name = rec.get("from_name") or " ".join(filter(None, (chat.get("first_name"), chat.get("last_name")))) or "Друг"
+        partner_username = (rec.get("from_username") or chat.get("username") or "").strip()
+        when = rec.get("date") or int(time.time())
+        when_str = time.strftime("%H:%M", time.localtime(when + TZ_HOURS * 3600))
+        who = html.escape(partner_name) + (f" @{html.escape(partner_username)}" if partner_username else "")
+        text = rec.get("text") or ""
+        media_type = rec.get("media_type") or "text"
+        local_file = rec.get("local_file")
+        caption = (f"🗑 <b>Сообщение удалено</b>\n"
+                   f"От: {who}\n"
+                   f"<i>Удалено {when_str}</i>")
+        if text:
+            caption += f"\n\n<blockquote>{html.escape(text[:900])}</blockquote>"
+        if media_type and media_type not in ("text", "other"):
+            caption += f"\n\n📎 Медиа: {html.escape(media_type)} (сохранено)"
+        markup = self.notify_markup(owner_id, chat["id"], rec["message_id"], "deleted",
+                                    partner_id, partner_username, with_restore=True)
+        if local_file and media_type in ("photo", "video", "video_note") and os.path.isfile(local_file):
+            try:
+                if media_type == "photo":
+                    self.api.upload_file(local_file, "sendPhoto", "photo", chat_id=owner_id,
+                                         caption=caption, parse_mode="HTML", reply_markup=markup)
+                elif media_type == "video":
+                    self.api.upload_file(local_file, "sendVideo", "video", chat_id=owner_id,
+                                         caption=caption, parse_mode="HTML", reply_markup=markup)
+                else:
+                    self.api.upload_file(local_file, "sendVideoNote", "video_note", chat_id=owner_id)
+                    self.api.call("sendMessage", chat_id=owner_id, text=caption,
+                                  parse_mode="HTML", reply_markup=markup)
+                return
+            except Exception as e:
+                log.info("notify_deleted media: %s", e)
+        self.api.call("sendMessage", chat_id=owner_id, text=caption,
+                      parse_mode="HTML", reply_markup=markup)
+
+    def notify_edited(self, conn, chat, old, new_text):
+        owner = conn["user"]
+        owner_id = owner["id"]
+        if self.store.is_muted(owner_id, "edited"):
+            return
+        partner_id = old.get("from_id") or chat["id"]
+        partner_name = old.get("from_name") or " ".join(filter(None, (chat.get("first_name"), chat.get("last_name")))) or "Друг"
+        partner_username = (old.get("from_username") or chat.get("username") or "").strip()
+        when = old.get("date") or int(time.time())
+        when_str = time.strftime("%H:%M", time.localtime(when + TZ_HOURS * 3600))
+        who = html.escape(partner_name) + (f" @{html.escape(partner_username)}" if partner_username else "")
+        old_text = old.get("text") or ""
+        caption = (f"✏️ <b>Сообщение изменено</b>\n"
+                   f"От: {who}\n"
+                   f"<i>{when_str}</i>\n\n"
+                   f"<b>Было:</b>\n<blockquote>{html.escape(old_text[:900])}</blockquote>\n"
+                   f"<b>Стало:</b>\n<blockquote>{html.escape((new_text or '')[:900])}</blockquote>")
+        markup = self.notify_markup(owner_id, chat["id"], old["message_id"], "edited",
+                                    partner_id, partner_username, with_restore=False)
+        self.api.call("sendMessage", chat_id=owner_id, text=caption,
+                      parse_mode="HTML", reply_markup=markup)
+
+    def on_admin_callback(self, query, data):
+        user = query["from"]
+        parts = data.split(":")
+        try:
+            if parts[0] == "mute" and len(parts) >= 2:
+                kind = parts[1]
+                if kind in ("deleted", "edited"):
+                    self.store.set_mute(user["id"], kind, 1)
+                    self.answer(query, "Уведомления отключены")
+                return
+            if parts[0] == "restore" and len(parts) >= 3:
+                chat_id = int(parts[1])
+                message_id = int(parts[2])
+                chat = self.store.get_biz_chat(chat_id)
+                if not chat:
+                    return self.answer(query, "Чат не найден")
+                if user["id"] != chat["owner_id"] and user["id"] != OWNER_ID:
+                    return self.answer(query, "Нет доступа")
+                rec = self.store.get_biz_message(chat_id, message_id)
+                if not rec:
+                    return self.answer(query, "Сообщение не найдено")
+                try:
+                    self.send_to_business_chat(chat["conn_id"], chat_id, rec)
+                    self.answer(query, "Отправлено в чат")
+                except Exception as e:
+                    log.exception("restore")
+                    self.answer(query, "Ошибка: " + str(e)[:100])
+                return
+        except Exception:
+            log.exception("admin callback")
+            self.answer(query)
+
+    def send_to_business_chat(self, conn_id, chat_id, rec):
+        media_type = rec.get("media_type") or "text"
+        local_file = rec.get("local_file")
+        text = rec.get("text") or ""
+        file_id = rec.get("file_id")
+        if local_file and os.path.isfile(local_file) and media_type not in ("text", "other"):
+            mf = {
+                "photo": ("sendPhoto", "photo"),
+                "video": ("sendVideo", "video"),
+                "video_note": ("sendVideoNote", "video_note"),
+                "document": ("sendDocument", "document"),
+                "animation": ("sendAnimation", "animation"),
+                "voice": ("sendVoice", "voice"),
+                "audio": ("sendAudio", "audio"),
+                "sticker": ("sendSticker", "sticker"),
+            }.get(media_type)
+            if mf:
+                method, field = mf
+                kwargs = {"chat_id": chat_id, "business_connection_id": conn_id}
+                if media_type not in ("video_note", "sticker") and text:
+                    kwargs["caption"] = text[:1024]
+                self.api.upload_file(local_file, method, field, **kwargs)
+                return
+        if media_type not in ("text", "other") and file_id:
+            mf = {
+                "photo": ("sendPhoto", "photo"),
+                "video": ("sendVideo", "video"),
+                "video_note": ("sendVideoNote", "video_note"),
+                "document": ("sendDocument", "document"),
+                "animation": ("sendAnimation", "animation"),
+                "voice": ("sendVoice", "voice"),
+                "audio": ("sendAudio", "audio"),
+                "sticker": ("sendSticker", "sticker"),
+            }.get(media_type)
+            if mf:
+                method, field = mf
+                kwargs = {"chat_id": chat_id, "business_connection_id": conn_id, field: file_id}
+                if media_type not in ("video_note", "sticker") and text:
+                    kwargs["caption"] = text[:1024]
+                self.api.call(method, **kwargs)
+                return
+        self.api.call("sendMessage", chat_id=chat_id, business_connection_id=conn_id,
+                      text=text or "(пусто)")
+
     def offer_name(self, chat_id, conn_id, scope, pet, sender, name):
         if not conn_id:
             pet["name"] = name
@@ -904,6 +1300,9 @@ class Bot:
             log.info("answerCallbackQuery: %s", e)
 
     def on_callback(self, query):
+        data = query.get("data", "")
+        if data.startswith("restore:") or data.startswith("mute:"):
+            return self.on_admin_callback(query, data)
         message = query.get("message")
         if not message or "chat" not in message:
             return self.answer(query)
@@ -911,7 +1310,7 @@ class Bot:
         if not ctx:
             return self.answer(query, "У бота нет права отвечать в этом чате")
         scope, conn_id, people = ctx
-        data, user, now = query.get("data", ""), query["from"], self.clock()
+        user, now = query["from"], self.clock()
         pet = self.store.get(scope)
         if not pet:
             return self.answer(query, "Питомца нет. Напишите .питомец")
@@ -973,7 +1372,6 @@ class Bot:
 
 # ==================== HTTP API + статика Mini App ====================
 def verify_init_data(init_data: str, bot_token: str):
-    """Проверка initData Mini App по HMAC-SHA256. Возвращает dict user или None."""
     try:
         params = dict(urllib.parse.parse_qsl(init_data, keep_blank_values=True))
         hash_val = params.pop("hash", None)
@@ -1028,6 +1426,8 @@ class ApiHandler(BaseHTTPRequestHandler):
             return self._api_messages(query)
         if path == "/api/avatar":
             return self._api_avatar(query)
+        if path == "/api/media":
+            return self._api_media(query)
         self._send_json({"error": "not found"}, 404)
 
     def _auth_user(self, query=None):
@@ -1093,7 +1493,9 @@ class ApiHandler(BaseHTTPRequestHandler):
         self._send_json({"messages": [
             {"message_id": r[0], "from_id": r[1], "from_name": r[2],
              "from_username": r[3], "text": r[4], "media_type": r[5],
-             "file_id": r[6], "date": r[7]}
+             "file_id": r[6], "date": r[7], "deleted": bool(r[8]),
+             "edited": bool(r[9]), "original_text": r[10],
+             "has_media": bool(r[11]), "view_once": bool(r[12])}
             for r in rows
         ]})
 
@@ -1116,6 +1518,34 @@ class ApiHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(data)))
         self.end_headers()
         self.wfile.write(data)
+
+    def _api_media(self, query):
+        user = self._auth_user(query)
+        if not user:
+            return
+        try:
+            chat_id = int(query.get("chat_id", ["0"])[0])
+            message_id = int(query.get("message_id", ["0"])[0])
+        except ValueError:
+            return self._send_json({"error": "bad args"}, 400)
+        row = self.bot_ref.store.get_local_file(chat_id, message_id)
+        if not row or not row[0]:
+            return self._send_json({"error": "not found"}, 404)
+        path = row[0]
+        if not os.path.isfile(path):
+            return self._send_json({"error": "not found"}, 404)
+        with open(path, "rb") as f:
+            content = f.read()
+        ext = os.path.splitext(path)[1].lower()
+        ctype = {".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".png": "image/png",
+                 ".mp4": "video/mp4", ".webm": "video/webm", ".gif": "image/gif",
+                 ".mov": "video/quicktime"}.get(ext, "application/octet-stream")
+        self.send_response(200)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Cache-Control", "public, max-age=3600")
+        self.send_header("Content-Length", str(len(content)))
+        self.end_headers()
+        self.wfile.write(content)
 
     def _serve_static(self, rel_path):
         if ".." in rel_path or rel_path.startswith("/"):
@@ -1151,6 +1581,7 @@ def start_http_server(bot, port):
 def main():
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     os.makedirs(AVATAR_DIR, exist_ok=True)
+    os.makedirs(MEDIA_DIR, exist_ok=True)
     log.info("Ключ картинок: %s", "задан" if IMAGE_KEY else "не задан")
     missing = [n for n in ("egg", *SPECIES) if not os.path.isfile(picture_path(n))]
     if missing:
@@ -1182,8 +1613,7 @@ def main():
         ])
         api.call("setChatMenuButton", menu_button={"type": "commands"})
         if OWNER_ID:
-            api.call("setChatMenuButton", chat_id=OWNER_ID,
-                     menu_button={"type": "commands"})
+            api.call("setChatMenuButton", chat_id=OWNER_ID, menu_button={"type": "commands"})
     except (TelegramError, OSError) as e:
         log.warning("setMyCommands: %s", e)
 
@@ -1191,7 +1621,8 @@ def main():
     while True:
         try:
             updates = api.call("getUpdates", offset=offset, timeout=50, allowed_updates=[
-                "message", "callback_query", "business_connection", "business_message"])
+                "message", "callback_query", "business_connection", "business_message",
+                "edited_business_message", "deleted_business_messages"])
         except Exception as e:
             log.error("getUpdates: %s", e)
             time.sleep(5)
