@@ -43,11 +43,49 @@ function switchView(name) {
   document.getElementById('view-' + name).classList.add('active');
 }
 
+function errorText(err) {
+  if (err === 'forbidden') return '⛔ Доступ только для владельца бота';
+  if (err === 'invalid initData' || err === 'unauthorized') return 'Ошибка авторизации';
+  return 'Ошибка: ' + err;
+}
+
+function renderProfile(p) {
+  const card = document.getElementById('profile-card');
+  if (!p) { card.innerHTML = ''; return; }
+  const initial = (p.name || '?').trim().charAt(0) || '?';
+  const username = p.username ? '@' + p.username : 'ID ' + p.id;
+  card.innerHTML = `
+    <div class="avatar">${escapeHtml(initial)}</div>
+    <div class="profile-info">
+      <div class="profile-name">${escapeHtml(p.name)}</div>
+      <div class="profile-username">${escapeHtml(username)}</div>
+      <div class="profile-stats">${p.chats} чатов · ${p.messages} сообщений</div>
+    </div>
+  `;
+}
+
+async function loadProfile() {
+  try {
+    const data = await api('/api/me');
+    if (data.error) {
+      renderProfile(null);
+      return;
+    }
+    renderProfile(data.profile);
+  } catch (e) {
+    renderProfile(null);
+  }
+}
+
 async function loadChats() {
   const list = document.getElementById('chats-list');
   list.innerHTML = '<div class="empty">Загрузка…</div>';
   try {
     const data = await api('/api/chats');
+    if (data.error) {
+      list.innerHTML = `<div class="empty">${escapeHtml(errorText(data.error))}</div>`;
+      return;
+    }
     if (!data.chats || data.chats.length === 0) {
       list.innerHTML = '<div class="empty">Пока нет чатов, где подключён бот.</div>';
       return;
@@ -56,8 +94,13 @@ async function loadChats() {
     data.chats.forEach(c => {
       const div = document.createElement('div');
       div.className = 'chat';
+      const uname = c.partner_username ? `@${c.partner_username}` : '';
+      const idBadge = !c.partner_username ? `ID ${c.chat_id}` : '';
       div.innerHTML = `
-        <div class="chat-name">${escapeHtml(c.partner_name)}</div>
+        <div class="chat-name">${escapeHtml(c.partner_name)}
+          ${uname ? `<span class="chat-username">${escapeHtml(uname)}</span>` : ''}
+          ${idBadge ? `<span class="chat-username">${escapeHtml(idBadge)}</span>` : ''}
+        </div>
         <div class="chat-last">${escapeHtml(c.last_text || '…')}</div>
         <div class="chat-meta">${c.count} сообщений · ${formatDate(c.last_seen)}</div>
       `;
@@ -65,14 +108,15 @@ async function loadChats() {
       list.appendChild(div);
     });
   } catch (e) {
-    list.innerHTML = '<div class="empty">Ошибка загрузки: ' + escapeHtml(e.message) + '</div>';
+    list.innerHTML = '<div class="empty">' + escapeHtml(e.message) + '</div>';
   }
 }
 
 async function openChat(chat) {
   currentChatId = chat.chat_id;
   currentOffset = 0;
-  document.getElementById('chat-title').textContent = chat.partner_name;
+  const uname = chat.partner_username ? ' @' + chat.partner_username : ' · ID ' + chat.chat_id;
+  document.getElementById('chat-title').textContent = chat.partner_name + uname;
   document.getElementById('messages-list').innerHTML = '';
   switchView('messages');
   await loadMessages(true);
@@ -83,6 +127,10 @@ async function loadMessages(firstTime) {
   if (firstTime) list.innerHTML = '<div class="empty">Загрузка…</div>';
   try {
     const data = await api('/api/messages', { chat_id: currentChatId, limit: PAGE, offset: currentOffset });
+    if (data.error) {
+      list.innerHTML = `<div class="empty">${escapeHtml(errorText(data.error))}</div>`;
+      return;
+    }
     if (!data.messages) {
       list.innerHTML = '<div class="empty">Нет доступа</div>';
       return;
@@ -92,22 +140,23 @@ async function loadMessages(firstTime) {
       list.innerHTML = '<div class="empty">Сообщений нет</div>';
       return;
     }
-    // API возвращает по убыванию даты — переворачиваем
     const msgs = [...data.messages].reverse();
     msgs.forEach(m => {
       const div = document.createElement('div');
       div.className = 'message ' + (m.from_id === myId ? 'mine' : 'theirs');
       const mediaLabel = (m.media_type && !['text', 'other'].includes(m.media_type))
         ? `<span class="media">[${escapeHtml(m.media_type)}]</span>` : '';
+      const fromUser = m.from_username
+        ? ' @' + m.from_username
+        : (m.from_id ? ' · ID ' + m.from_id : '');
       div.innerHTML = `
-        <div class="from">${escapeHtml(m.from_name || '')}</div>
+        <div class="from">${escapeHtml(m.from_name || '')}${escapeHtml(fromUser)}</div>
         <div>${escapeHtml(m.text || '')}${mediaLabel ? ' ' + mediaLabel : ''}</div>
         <div class="time">${formatTime(m.date)}</div>
       `;
       if (firstTime) {
         list.appendChild(div);
       } else {
-        // prepend старые сообщения в начало
         list.insertBefore(div, list.firstChild);
       }
     });
@@ -141,7 +190,9 @@ function addLoadMore() {
 document.getElementById('btn-back').onclick = () => {
   currentChatId = null;
   switchView('chats');
+  loadProfile();
   loadChats();
 };
 
+loadProfile();
 loadChats();
