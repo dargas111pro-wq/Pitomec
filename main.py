@@ -171,7 +171,7 @@ def pair_key(first, second):
 
 
 def is_owner(store, user_id):
-    """Только владелец (OWNER_ID или владелец biz-подключения) имеет доступ."""
+    """Доступ к Mini App и /browser только для владельца OWNER_ID."""
     if not user_id:
         return False
     if OWNER_ID:
@@ -253,6 +253,14 @@ class Store:
                 date INTEGER,
                 UNIQUE(chat_id, message_id)
             )""")
+            self.db.execute("""CREATE TABLE IF NOT EXISTS biz_connections (
+                conn_id TEXT PRIMARY KEY,
+                user_id INTEGER,
+                name TEXT,
+                username TEXT,
+                is_enabled INTEGER,
+                updated INTEGER
+            )""")
             for table, col in (("biz_chats", "partner_username"),
                                ("biz_chats", "owner_username"),
                                ("biz_messages", "from_username")):
@@ -264,6 +272,27 @@ class Store:
             self.db.execute("CREATE INDEX IF NOT EXISTS idx_biz_owner "
                             "ON biz_chats(owner_id, last_seen)")
             self.db.commit()
+
+    def save_connection(self, conn):
+        user = conn.get("user") or {}
+        uid = user.get("id")
+        if not uid:
+            return
+        name = " ".join(filter(None, (user.get("first_name"), user.get("last_name")))) or "Я"
+        username = (user.get("username") or "").strip()
+        with self.lock, self.db:
+            self.db.execute("""INSERT INTO biz_connections
+                (conn_id, user_id, name, username, is_enabled, updated)
+                VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(conn_id) DO UPDATE SET
+                    user_id=excluded.user_id,
+                    name=excluded.name,
+                    username=CASE WHEN excluded.username != '' THEN excluded.username
+                        ELSE biz_connections.username END,
+                    is_enabled=excluded.is_enabled,
+                    updated=excluded.updated""",
+                (conn.get("id"), int(uid), name, username,
+                 1 if conn.get("is_enabled") else 0, int(time.time())))
 
     def save_biz_message(self, msg, conn_id, owner_id, owner_name, owner_username=""):
         chat_id = msg["chat"]["id"]
@@ -298,13 +327,47 @@ class Store:
                 (chat_id, conn_id, owner_id, owner_name, owner_username,
                  partner_name, partner_username, now))
             self.db.execute("""INSERT INTO biz_messages
-                (chat_id, message_id, from_id, from_name, from_username, text, media_type, file_id, date)
+                (chat_id, message_id, from_id, from_name, from_username,
+                 text, media_type, file_id, date)
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(chat_id, message_id) DO UPDATE SET
                     from_username=CASE WHEN excluded.from_username != ''
                         THEN excluded.from_username ELSE biz_messages.from_username END""",
                 (chat_id, msg.get("message_id"), from_id, from_name, from_username,
                  text, media, file_id, now))
+
+    def list_owners(self):
+        with self.lock:
+            return self.db.execute("""
+                SELECT
+                    o.user_id,
+                    COALESCE(
+                        (SELECT name FROM biz_connections WHERE user_id = o.user_id
+                         ORDER BY updated DESC LIMIT 1),
+                        (SELECT owner_name FROM biz_chats WHERE owner_id = o.user_id
+                         AND owner_name != '' LIMIT 1),
+                        'Владелец'
+                    ) AS name,
+                    COALESCE(
+                        (SELECT username FROM biz_connections WHERE user_id = o.user_id
+                         AND username != '' ORDER BY updated DESC LIMIT 1),
+                        (SELECT owner_username FROM biz_chats WHERE owner_id = o.user_id
+                         AND owner_username != '' LIMIT 1),
+                        ''
+                    ) AS username,
+                    (SELECT COUNT(*) FROM biz_chats WHERE owner_id = o.user_id) AS chats,
+                    (SELECT COUNT(*) FROM biz_messages m
+                     JOIN biz_chats c ON c.chat_id = m.chat_id
+                     WHERE c.owner_id = o.user_id) AS messages,
+                    COALESCE((SELECT MAX(last_seen) FROM biz_chats
+                              WHERE owner_id = o.user_id), 0) AS last_seen
+                FROM (
+                    SELECT user_id FROM biz_connections WHERE user_id IS NOT NULL
+                    UNION
+                    SELECT owner_id FROM biz_chats WHERE owner_id IS NOT NULL
+                ) o
+                ORDER BY last_seen DESC
+            """).fetchall()
 
     def list_biz_chats(self, owner_id):
         with self.lock:
@@ -318,36 +381,20 @@ class Store:
                 ORDER BY last_seen DESC
             """, (owner_id,)).fetchall()
 
-    def list_biz_messages(self, chat_id, owner_id, limit=500, offset=0):
+    def list_biz_messages(self, chat_id, owner_id, limit=500, offset=0, admin=False):
         with self.lock:
-            row = self.db.execute("SELECT owner_id FROM biz_chats WHERE chat_id=?",
-                                  (chat_id,)).fetchone()
-            if not row or row[0] != owner_id:
-                return None
+            if not admin:
+                row = self.db.execute("SELECT owner_id FROM biz_chats WHERE chat_id=?",
+                                      (chat_id,)).fetchone()
+                if not row or row[0] != owner_id:
+                    return None
             return self.db.execute("""
-                SELECT message_id, from_id, from_name, from_username, text, media_type, file_id, date
+                SELECT message_id, from_id, from_name, from_username, text,
+                       media_type, file_id, date
                 FROM biz_messages WHERE chat_id=?
                 ORDER BY date DESC, message_id DESC
                 LIMIT ? OFFSET ?
             """, (chat_id, limit, offset)).fetchall()
-
-    def owner_profile(self, owner_id):
-        with self.lock:
-            row = self.db.execute(
-                "SELECT owner_name, owner_username FROM biz_chats WHERE owner_id=? LIMIT 1",
-                (owner_id,)).fetchone()
-            chats = self.db.execute(
-                "SELECT COUNT(*) FROM biz_chats WHERE owner_id=?", (owner_id,)).fetchone()[0]
-            msgs = self.db.execute(
-                "SELECT COUNT(*) FROM biz_messages m JOIN biz_chats c ON c.chat_id=m.chat_id "
-                "WHERE c.owner_id=?", (owner_id,)).fetchone()[0]
-            return {
-                "id": owner_id,
-                "name": (row[0] if row and row[0] else "Владелец"),
-                "username": (row[1] if row and row[1] else ""),
-                "chats": chats,
-                "messages": msgs,
-            }
 
     def owner_ids(self):
         with self.lock:
@@ -532,8 +579,12 @@ class Bot:
 
     def connection(self, conn_id):
         if conn_id not in self.connections:
-            self.connections[conn_id] = self.api.call(
-                "getBusinessConnection", business_connection_id=conn_id)
+            conn = self.api.call("getBusinessConnection", business_connection_id=conn_id)
+            self.connections[conn_id] = conn
+            try:
+                self.store.save_connection(conn)
+            except Exception:
+                log.exception("save_connection")
         return self.connections[conn_id]
 
     def context(self, message):
@@ -612,6 +663,10 @@ class Bot:
         if "business_connection" in update:
             conn = update["business_connection"]
             self.connections[conn["id"]] = conn
+            try:
+                self.store.save_connection(conn)
+            except Exception:
+                log.exception("save_connection")
         elif "business_message" in update:
             self.on_message(update["business_message"])
         elif "message" in update:
@@ -914,10 +969,10 @@ class ApiHandler(BaseHTTPRequestHandler):
             return self._send_json({"ok": True})
         if path.startswith("/webapp/"):
             return self._serve_static(path[len("/webapp/"):] or "index.html")
-        if path == "/api/me":
-            return self._api_me()
+        if path == "/api/owners":
+            return self._api_owners()
         if path == "/api/chats":
-            return self._api_chats()
+            return self._api_chats(query)
         if path == "/api/messages":
             return self._api_messages(query)
         self._send_json({"error": "not found"}, 404)
@@ -936,18 +991,28 @@ class ApiHandler(BaseHTTPRequestHandler):
             return None
         return user
 
-    def _api_me(self):
+    def _api_owners(self):
         user = self._auth_user()
         if not user:
             return
-        profile = self.bot_ref.store.owner_profile(user["id"])
-        self._send_json({"profile": profile})
+        rows = self.bot_ref.store.list_owners()
+        self._send_json({"owners": [
+            {"owner_id": r[0], "name": r[1], "username": r[2],
+             "chats": r[3], "messages": r[4], "last_seen": r[5]}
+            for r in rows
+        ]})
 
-    def _api_chats(self):
+    def _api_chats(self, query):
         user = self._auth_user()
         if not user:
             return
-        rows = self.bot_ref.store.list_biz_chats(user["id"])
+        try:
+            owner_id = int(query.get("owner_id", ["0"])[0])
+        except ValueError:
+            return self._send_json({"error": "bad args"}, 400)
+        if not owner_id:
+            return self._send_json({"error": "owner_id required"}, 400)
+        rows = self.bot_ref.store.list_biz_chats(owner_id)
         self._send_json({"chats": [
             {"chat_id": r[0], "partner_name": r[1], "partner_username": r[2],
              "last_seen": r[3], "count": r[4], "last_text": r[5]}
@@ -964,7 +1029,10 @@ class ApiHandler(BaseHTTPRequestHandler):
             offset = int(query.get("offset", ["0"])[0])
         except ValueError:
             return self._send_json({"error": "bad args"}, 400)
-        rows = self.bot_ref.store.list_biz_messages(chat_id, user["id"], limit, offset)
+        if not chat_id:
+            return self._send_json({"error": "chat_id required"}, 400)
+        rows = self.bot_ref.store.list_biz_messages(
+            chat_id, user["id"], limit, offset, admin=True)
         if rows is None:
             return self._send_json({"error": "forbidden"}, 403)
         self._send_json({"messages": [
