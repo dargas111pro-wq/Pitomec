@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Бот-питомец для Telegram Business + Mini App для просмотра переписок."""
-import html
-import hmac
 import hashlib
+import hmac
+import html
 import json
 import logging
 import os
@@ -10,8 +10,8 @@ import random
 import sqlite3
 import threading
 import time
-import urllib.error
 import unicodedata
+import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
@@ -23,6 +23,8 @@ log = logging.getLogger("pet")
 DB_PATH = os.getenv("PET_DB") or ("/app/data/pets.db" if os.path.isdir("/app/data") else "pets.db")
 IMAGE_KEY = os.getenv("IMAGE_API_KEY", "").strip()
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
+# Доступ к Mini App и /browser только для этого Telegram ID.
+OWNER_ID = int(os.getenv("OWNER_ID", "7795597586") or "0")
 
 
 def picture_path(name):
@@ -56,7 +58,7 @@ COMMANDS = {
     "/помощь": "help", "/help": "help",
 }
 NEW_COMMANDS = ("/завести", "/new")
-BROWSER_COMMANDS = ("/browser", "/переписки", "/messages")  # === NEW ===
+BROWSER_COMMANDS = ("/browser", "/переписки", "/messages")
 
 HELP = ("🐾 <b>Команды</b>\n"
         ".питомец — позвать (если его нет, появится яйцо)\n"
@@ -67,7 +69,7 @@ HELP = ("🐾 <b>Команды</b>\n"
         ".фото — новый портрет\n"
         ".тихо — выключить или включить сообщения от питомца\n"
         ".отпустить — попрощаться\n"
-        ".browser — открыть просмотр переписок (только в личке с ботом)")
+        ".browser — открыть просмотр переписок (только владельцу, в личке с ботом)")
 
 
 class TelegramError(Exception):
@@ -79,7 +81,7 @@ class TelegramError(Exception):
 
 class Telegram:
     def __init__(self, token):
-        self.token = token  # === NEW === нужен для проверки initData
+        self.token = token
         self.base = f"https://api.telegram.org/bot{token}/"
 
     def call(self, method, **params):
@@ -168,6 +170,18 @@ def pair_key(first, second):
     return f"pair:{low}:{high}"
 
 
+def is_owner(store, user_id):
+    """Только владелец (OWNER_ID или владелец biz-подключения) имеет доступ."""
+    if not user_id:
+        return False
+    if OWNER_ID:
+        return int(user_id) == OWNER_ID
+    try:
+        return int(user_id) in store.owner_ids()
+    except Exception:
+        return False
+
+
 def _media_type(msg):
     if msg.get("text"):
         return "text"
@@ -203,18 +217,17 @@ def _file_id(msg):
 
 class Store:
     def __init__(self, path):
-        self.db = sqlite3.connect(path, check_same_thread=False)  # === NEW ===
-        self.db.execute("PRAGMA journal_mode=WAL")               # === NEW ===
-        self.lock = threading.RLock()                            # === NEW ===
+        self.db = sqlite3.connect(path, check_same_thread=False)
+        self.db.execute("PRAGMA journal_mode=WAL")
+        self.lock = threading.RLock()
         self.db.execute("CREATE TABLE IF NOT EXISTS pets "
                         "(scope TEXT PRIMARY KEY, data TEXT NOT NULL)")
         self.db.execute("CREATE TABLE IF NOT EXISTS aliases "
                         "(viewer INTEGER, target INTEGER, name TEXT, "
                         "PRIMARY KEY (viewer, target))")
-        self._init_biz()  # === NEW ===
+        self._init_biz()
         self.migrate()
 
-    # === NEW === бизнес-чаты и сообщения
     def _init_biz(self):
         with self.lock:
             self.db.execute("""CREATE TABLE IF NOT EXISTS biz_chats (
@@ -223,6 +236,7 @@ class Store:
                 owner_id INTEGER,
                 owner_name TEXT,
                 partner_name TEXT,
+                partner_username TEXT,
                 last_seen INTEGER
             )""")
             self.db.execute("""CREATE TABLE IF NOT EXISTS biz_messages (
@@ -231,12 +245,18 @@ class Store:
                 message_id INTEGER NOT NULL,
                 from_id INTEGER,
                 from_name TEXT,
+                from_username TEXT,
                 text TEXT,
                 media_type TEXT,
                 file_id TEXT,
                 date INTEGER,
                 UNIQUE(chat_id, message_id)
             )""")
+            for table, col in (("biz_chats", "partner_username"),
+                               ("biz_messages", "from_username")):
+                cols = [r[1] for r in self.db.execute(f"PRAGMA table_info({table})")]
+                if col not in cols:
+                    self.db.execute(f"ALTER TABLE {table} ADD COLUMN {col} TEXT")
             self.db.execute("CREATE INDEX IF NOT EXISTS idx_biz_chat_date "
                             "ON biz_messages(chat_id, date)")
             self.db.execute("CREATE INDEX IF NOT EXISTS idx_biz_owner "
@@ -247,36 +267,44 @@ class Store:
         chat_id = msg["chat"]["id"]
         chat = msg["chat"]
         partner_name = " ".join(filter(None, (chat.get("first_name"), chat.get("last_name")))) or "Друг"
+        partner_username = (chat.get("username") or "").strip()
         sender = msg.get("from", {})
         from_id = sender.get("id")
         from_name = " ".join(filter(None, (sender.get("first_name"), sender.get("last_name")))) or "?"
+        from_username = (sender.get("username") or "").strip()
         text = msg.get("text") or msg.get("caption") or ""
         media = _media_type(msg)
         file_id = _file_id(msg)
         now = msg.get("date") or int(time.time())
         with self.lock, self.db:
             self.db.execute("""INSERT INTO biz_chats
-                (chat_id, conn_id, owner_id, owner_name, partner_name, last_seen)
-                VALUES (?, ?, ?, ?, ?, ?)
+                (chat_id, conn_id, owner_id, owner_name, partner_name, partner_username, last_seen)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(chat_id) DO UPDATE SET
                     conn_id=excluded.conn_id,
                     owner_id=excluded.owner_id,
                     owner_name=excluded.owner_name,
                     partner_name=excluded.partner_name,
+                    partner_username=CASE WHEN excluded.partner_username != ''
+                        THEN excluded.partner_username ELSE biz_chats.partner_username END,
                     last_seen=excluded.last_seen""",
-                (chat_id, conn_id, owner_id, owner_name, partner_name, now))
-            self.db.execute("""INSERT OR IGNORE INTO biz_messages
-                (chat_id, message_id, from_id, from_name, text, media_type, file_id, date)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
-                (chat_id, msg.get("message_id"), from_id, from_name, text, media, file_id, now))
+                (chat_id, conn_id, owner_id, owner_name, partner_name, partner_username, now))
+            self.db.execute("""INSERT INTO biz_messages
+                (chat_id, message_id, from_id, from_name, from_username, text, media_type, file_id, date)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(chat_id, message_id) DO UPDATE SET
+                    from_username=CASE WHEN excluded.from_username != ''
+                        THEN excluded.from_username ELSE biz_messages.from_username END""",
+                (chat_id, msg.get("message_id"), from_id, from_name, from_username,
+                 text, media, file_id, now))
 
     def list_biz_chats(self, owner_id):
         with self.lock:
             return self.db.execute("""
-                SELECT chat_id, partner_name, last_seen,
+                SELECT chat_id, partner_name, partner_username, last_seen,
                     (SELECT COUNT(*) FROM biz_messages WHERE chat_id = biz_chats.chat_id),
                     (SELECT text FROM biz_messages WHERE chat_id = biz_chats.chat_id
-                     ORDER BY date DESC LIMIT 1)
+                     ORDER BY date DESC, message_id DESC LIMIT 1)
                 FROM biz_chats
                 WHERE owner_id = ?
                 ORDER BY last_seen DESC
@@ -289,13 +317,17 @@ class Store:
             if not row or row[0] != owner_id:
                 return None
             return self.db.execute("""
-                SELECT message_id, from_id, from_name, text, media_type, file_id, date
+                SELECT message_id, from_id, from_name, from_username, text, media_type, file_id, date
                 FROM biz_messages WHERE chat_id=?
                 ORDER BY date DESC, message_id DESC
                 LIMIT ? OFFSET ?
             """, (chat_id, limit, offset)).fetchall()
 
-    # существующие методы Store с локом
+    def owner_ids(self):
+        with self.lock:
+            return [r[0] for r in self.db.execute(
+                "SELECT DISTINCT owner_id FROM biz_chats WHERE owner_id IS NOT NULL")]
+
     def set_alias(self, viewer, target, name):
         with self.lock, self.db:
             self.db.execute("INSERT OR REPLACE INTO aliases VALUES (?, ?, ?)",
@@ -338,7 +370,7 @@ class Store:
             self.db.execute("DELETE FROM pets WHERE scope=?", (scope,))
 
 
-# ---------- логика питомца (без изменений) ----------
+# ---------- логика питомца ----------
 def clamp(value):
     return max(0.0, min(100.0, value))
 
@@ -561,13 +593,15 @@ class Bot:
         elif "callback_query" in update:
             self.on_callback(update["callback_query"])
 
-    # === NEW === открыть мини-апп
     def handle_browser(self, message):
         chat = message["chat"]
         conn_id = message.get("business_connection_id")
         if chat["type"] != "private" or conn_id:
             return self.send(chat["id"], conn_id,
                              "Команда работает только в личке с ботом.")
+        uid = (message.get("from") or {}).get("id")
+        if not is_owner(self.store, uid):
+            return self.send(chat["id"], None, "⛔ Команда только для владельца бота.")
         public_url = os.getenv("PUBLIC_URL", "").strip()
         if not public_url:
             return self.send(chat["id"], None,
@@ -584,7 +618,6 @@ class Bot:
         if message.get("sender_business_bot"):
             return
 
-        # === NEW === сохраняем ВСЕ бизнес-сообщения
         if message.get("business_connection_id"):
             try:
                 conn = self.connection(message["business_connection_id"])
@@ -605,7 +638,6 @@ class Bot:
             command = "/" + command[1:]
         arg = parts[1].strip()[:24] if len(parts) > 1 else ""
 
-        # === NEW === /browser обрабатываем до всего остального
         if command in BROWSER_COMMANDS and not arg:
             return self.handle_browser(message)
 
@@ -805,7 +837,7 @@ class Bot:
                 raise
 
 
-# ==================== NEW: HTTP API + статика Mini App ====================
+# ==================== HTTP API + статика Mini App ====================
 def verify_init_data(init_data: str, bot_token: str):
     """Проверка initData Mini App по HMAC-SHA256. Возвращает dict user или None."""
     try:
@@ -821,8 +853,10 @@ def verify_init_data(init_data: str, bot_token: str):
         return json.loads(params.get("user", "{}"))
     except Exception:
         return None
+
+
 class ApiHandler(BaseHTTPRequestHandler):
-    bot_ref = None  # Bot
+    bot_ref = None
 
     def log_message(self, fmt, *args):
         log.debug("HTTP: " + fmt, *args)
@@ -867,6 +901,9 @@ class ApiHandler(BaseHTTPRequestHandler):
         if not user:
             self._send_json({"error": "invalid initData"}, 401)
             return None
+        if not is_owner(self.bot_ref.store, user.get("id")):
+            self._send_json({"error": "forbidden"}, 403)
+            return None
         return user
 
     def _api_chats(self):
@@ -875,8 +912,8 @@ class ApiHandler(BaseHTTPRequestHandler):
             return
         rows = self.bot_ref.store.list_biz_chats(user["id"])
         self._send_json({"chats": [
-            {"chat_id": r[0], "partner_name": r[1], "last_seen": r[2],
-             "count": r[3], "last_text": r[4]}
+            {"chat_id": r[0], "partner_name": r[1], "partner_username": r[2],
+             "last_seen": r[3], "count": r[4], "last_text": r[5]}
             for r in rows
         ]})
 
@@ -895,7 +932,8 @@ class ApiHandler(BaseHTTPRequestHandler):
             return self._send_json({"error": "forbidden"}, 403)
         self._send_json({"messages": [
             {"message_id": r[0], "from_id": r[1], "from_name": r[2],
-             "text": r[3], "media_type": r[4], "file_id": r[5], "date": r[6]}
+             "from_username": r[3], "text": r[4], "media_type": r[5],
+             "file_id": r[6], "date": r[7]}
             for r in rows
         ]})
 
@@ -904,7 +942,7 @@ class ApiHandler(BaseHTTPRequestHandler):
             return self._send_json({"error": "bad path"}, 400)
         base = os.path.join(APP_DIR, "webapp")
         full = os.path.normpath(os.path.join(base, rel_path))
-        if not full.startswith(base) or not os.path.isfile(full):
+        if os.path.commonpath([base, full]) != base or not os.path.isfile(full):
             return self._send_json({"error": "not found"}, 404)
         with open(full, "rb") as f:
             content = f.read()
@@ -945,18 +983,17 @@ def main():
     bot = Bot(api, store)
     me = api.call("getMe")
     log.info("Запущен @%s", me["username"])
+    log.info("OWNER_ID: %s", OWNER_ID or "авто по biz_chats")
     if not me.get("can_connect_to_business"):
         log.warning("Включите Business Mode (Secretary Mode) у бота в @BotFather")
 
-    # === NEW === HTTP API + Mini App
-    port = int(os.getenv("PORT", "0"))
+    port = int(os.getenv("PORT", "3000"))
     if port > 0:
         start_http_server(bot, port)
         log.info("HTTP сервер слушает :%d", port)
     else:
         log.warning("PORT не задан — мини-приложение недоступно")
 
-    # === NEW === меню команд
     try:
         api.call("setMyCommands", commands=[
             {"command": "browser", "description": "📱 Переписки"},
