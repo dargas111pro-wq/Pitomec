@@ -1,0 +1,997 @@
+#!/usr/bin/env python3
+"""Бот-питомец для Telegram Business + Mini App для просмотра переписок."""
+import html
+import hmac
+import hashlib
+import json
+import logging
+import os
+import random
+import sqlite3
+import threading
+import time
+import urllib.error
+import unicodedata
+import urllib.parse
+import urllib.request
+import uuid
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from threading import Thread
+
+log = logging.getLogger("pet")
+
+DB_PATH = os.getenv("PET_DB") or ("/app/data/pets.db" if os.path.isdir("/app/data") else "pets.db")
+IMAGE_KEY = os.getenv("IMAGE_API_KEY", "").strip()
+APP_DIR = os.path.dirname(os.path.abspath(__file__))
+
+
+def picture_path(name):
+    path = os.path.join(APP_DIR, "img", f"{name}.jpg")
+    return path if os.path.isfile(path) else os.path.join(APP_DIR, f"{name}.jpg")
+
+
+PICTURE_OF = {"cat": "kitten", "dog": "puppy", "dragon": "baby dragon", "hamster": "hamster"}
+DECAY_PER_HOUR = {"food": 6, "joy": 4, "clean": 3}
+TZ_HOURS = int(os.getenv("TZ_HOURS", "3"))
+NAG_EVERY = 4 * 3600
+NAG_HOURS = range(9, 23)
+SPECIES = {"cat": "kitten"}
+
+ACTIONS = {
+    "feed": ({"food": 30, "clean": -5}, 60, "Ммм, вкусно! Спасибо, {who}!"),
+    "play": ({"joy": 25, "food": -8, "clean": -8}, 60, "{who}, давай ещё!"),
+    "wash": ({"clean": 40, "joy": -5}, 60, "{who}, я теперь блестю!"),
+    "pet":  ({"joy": 12}, 30, "Мур. Как приятно, {who}!"),
+}
+
+COMMANDS = {
+    "/pet": "show", "/питомец": "show", "/start": "show",
+    "/покормить": "feed", "/feed": "feed",
+    "/погладить": "pet", "/stroke": "pet",
+    "/поиграть": "play", "/play": "play",
+    "/помыть": "wash", "/wash": "wash",
+    "/фото": "redraw", "/photo": "redraw",
+    "/тихо": "quiet", "/quiet": "quiet",
+    "/отпустить": "release", "/release": "release",
+    "/помощь": "help", "/help": "help",
+}
+NEW_COMMANDS = ("/завести", "/new")
+BROWSER_COMMANDS = ("/browser", "/переписки", "/messages")  # === NEW ===
+
+HELP = ("🐾 <b>Команды</b>\n"
+        ".питомец — позвать (если его нет, появится яйцо)\n"
+        ".питомец Имя — яйцо с этим именем\n"
+        ".имя Имя — предложить новое имя\n"
+        ".ник Имя — как питомцу звать собеседника\n"
+        ".покормить .погладить .поиграть .помыть\n"
+        ".фото — новый портрет\n"
+        ".тихо — выключить или включить сообщения от питомца\n"
+        ".отпустить — попрощаться\n"
+        ".browser — открыть просмотр переписок (только в личке с ботом)")
+
+
+class TelegramError(Exception):
+    def __init__(self, code, description):
+        super().__init__(f"{code}: {description}")
+        self.code = code
+        self.description = description
+
+
+class Telegram:
+    def __init__(self, token):
+        self.token = token  # === NEW === нужен для проверки initData
+        self.base = f"https://api.telegram.org/bot{token}/"
+
+    def call(self, method, **params):
+        data = json.dumps({k: v for k, v in params.items() if v is not None}).encode()
+        req = urllib.request.Request(self.base + method, data,
+                                     {"Content-Type": "application/json"})
+        for attempt in range(3):
+            try:
+                with urllib.request.urlopen(req, timeout=70) as resp:
+                    return json.load(resp)["result"]
+            except urllib.error.HTTPError as e:
+                body = json.load(e)
+                wait = body.get("parameters", {}).get("retry_after")
+                if wait and attempt < 2:
+                    time.sleep(wait)
+                    continue
+                raise TelegramError(e.code, body.get("description", "")) from None
+
+    def upload_photo(self, photo, method="sendPhoto", field="photo", **params):
+        boundary = uuid.uuid4().hex
+        body = b""
+        for key, value in params.items():
+            if value is None:
+                continue
+            if isinstance(value, dict):
+                value = json.dumps(value)
+            body += (f"--{boundary}\r\nContent-Disposition: form-data; "
+                     f'name="{key}"\r\n\r\n{value}\r\n').encode()
+        body += (f"--{boundary}\r\nContent-Disposition: form-data; "
+                 f'name="{field}"; filename="pet.jpg"\r\n'
+                 "Content-Type: image/jpeg\r\n\r\n").encode()
+        body += photo + f"\r\n--{boundary}--\r\n".encode()
+        req = urllib.request.Request(
+            self.base + method, body,
+            {"Content-Type": f"multipart/form-data; boundary={boundary}"})
+        try:
+            with urllib.request.urlopen(req, timeout=70) as resp:
+                return json.load(resp)["result"]
+        except urllib.error.HTTPError as e:
+            raise TelegramError(e.code, json.load(e).get("description", "")) from None
+
+
+def draw_pet(species):
+    image = ai_picture(species)
+    if image:
+        return image
+    try:
+        with open(picture_path(species), "rb") as f:
+            return f.read()
+    except OSError as e:
+        log.warning("Нет готовой картинки: %s", e)
+        return None
+
+
+def ai_picture(species):
+    ai_picture.error = "не задан IMAGE_API_KEY"
+    if not IMAGE_KEY:
+        return None
+    subject = ("a pale speckled egg wrapped in a blue scarf on a round blue cushion" if species == "egg"
+               else f"a cute {SPECIES[species]} with a blue neckerchief sitting on a round blue cushion")
+    prompt = f"{subject}, pastel blue background, soap bubbles, soft 3d cartoon style, no text"
+    url = ("https://gen.pollinations.ai/image/" + urllib.parse.quote(prompt)
+           + f"?width=1024&height=768&seed={uuid.uuid4().int % 1000000}")
+    req = urllib.request.Request(url, headers={
+        "Authorization": f"Bearer {IMAGE_KEY}", "User-Agent": "pet-bot/1.0"})
+    try:
+        with urllib.request.urlopen(req, timeout=60) as resp:
+            if resp.headers.get_content_maintype() != "image":
+                ai_picture.error = "генератор вернул не картинку"
+                log.warning("Картинка не получилась: %s", ai_picture.error)
+                return None
+            data = resp.read()
+            ai_picture.error = None
+            return data
+    except OSError as e:
+        ai_picture.error = str(e)
+        log.warning("Картинка не получилась: %s", e)
+        return None
+
+
+ai_picture.error = None
+
+
+def pair_key(first, second):
+    low, high = sorted((int(first), int(second)))
+    return f"pair:{low}:{high}"
+
+
+def _media_type(msg):
+    if msg.get("text"):
+        return "text"
+    if msg.get("photo"):
+        return "photo"
+    if msg.get("video"):
+        return "video"
+    if msg.get("document"):
+        return "document"
+    if msg.get("audio"):
+        return "audio"
+    if msg.get("voice"):
+        return "voice"
+    if msg.get("video_note"):
+        return "video_note"
+    if msg.get("sticker"):
+        return "sticker"
+    if msg.get("animation"):
+        return "animation"
+    return "other"
+
+
+def _file_id(msg):
+    for key in ("photo", "document", "video", "audio", "voice",
+                "sticker", "animation", "video_note"):
+        val = msg.get(key)
+        if val:
+            if isinstance(val, list):
+                return val[-1]["file_id"]
+            return val.get("file_id")
+    return None
+
+
+class Store:
+    def __init__(self, path):
+        self.db = sqlite3.connect(path, check_same_thread=False)  # === NEW ===
+        self.db.execute("PRAGMA journal_mode=WAL")               # === NEW ===
+        self.lock = threading.RLock()                            # === NEW ===
+        self.db.execute("CREATE TABLE IF NOT EXISTS pets "
+                        "(scope TEXT PRIMARY KEY, data TEXT NOT NULL)")
+        self.db.execute("CREATE TABLE IF NOT EXISTS aliases "
+                        "(viewer INTEGER, target INTEGER, name TEXT, "
+                        "PRIMARY KEY (viewer, target))")
+        self._init_biz()  # === NEW ===
+        self.migrate()
+
+    # === NEW === бизнес-чаты и сообщения
+    def _init_biz(self):
+        with self.lock:
+            self.db.execute("""CREATE TABLE IF NOT EXISTS biz_chats (
+                chat_id INTEGER PRIMARY KEY,
+                conn_id TEXT,
+                owner_id INTEGER,
+                owner_name TEXT,
+                partner_name TEXT,
+                last_seen INTEGER
+            )""")
+            self.db.execute("""CREATE TABLE IF NOT EXISTS biz_messages (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                chat_id INTEGER NOT NULL,
+                message_id INTEGER NOT NULL,
+                from_id INTEGER,
+                from_name TEXT,
+                text TEXT,
+                media_type TEXT,
+                file_id TEXT,
+                date INTEGER,
+                UNIQUE(chat_id, message_id)
+            )""")
+            self.db.execute("CREATE INDEX IF NOT EXISTS idx_biz_chat_date "
+                            "ON biz_messages(chat_id, date)")
+            self.db.execute("CREATE INDEX IF NOT EXISTS idx_biz_owner "
+                            "ON biz_chats(owner_id, last_seen)")
+            self.db.commit()
+
+    def save_biz_message(self, msg, conn_id, owner_id, owner_name):
+        chat_id = msg["chat"]["id"]
+        chat = msg["chat"]
+        partner_name = " ".join(filter(None, (chat.get("first_name"), chat.get("last_name")))) or "Друг"
+        sender = msg.get("from", {})
+        from_id = sender.get("id")
+        from_name = " ".join(filter(None, (sender.get("first_name"), sender.get("last_name")))) or "?"
+        text = msg.get("text") or msg.get("caption") or ""
+        media = _media_type(msg)
+        file_id = _file_id(msg)
+        now = msg.get("date") or int(time.time())
+        with self.lock, self.db:
+            self.db.execute("""INSERT INTO biz_chats
+                (chat_id, conn_id, owner_id, owner_name, partner_name, last_seen)
+                VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(chat_id) DO UPDATE SET
+                    conn_id=excluded.conn_id,
+                    owner_id=excluded.owner_id,
+                    owner_name=excluded.owner_name,
+                    partner_name=excluded.partner_name,
+                    last_seen=excluded.last_seen""",
+                (chat_id, conn_id, owner_id, owner_name, partner_name, now))
+            self.db.execute("""INSERT OR IGNORE INTO biz_messages
+                (chat_id, message_id, from_id, from_name, text, media_type, file_id, date)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+                (chat_id, msg.get("message_id"), from_id, from_name, text, media, file_id, now))
+
+    def list_biz_chats(self, owner_id):
+        with self.lock:
+            return self.db.execute("""
+                SELECT chat_id, partner_name, last_seen,
+                    (SELECT COUNT(*) FROM biz_messages WHERE chat_id = biz_chats.chat_id),
+                    (SELECT text FROM biz_messages WHERE chat_id = biz_chats.chat_id
+                     ORDER BY date DESC LIMIT 1)
+                FROM biz_chats
+                WHERE owner_id = ?
+                ORDER BY last_seen DESC
+            """, (owner_id,)).fetchall()
+
+    def list_biz_messages(self, chat_id, owner_id, limit=500, offset=0):
+        with self.lock:
+            row = self.db.execute("SELECT owner_id FROM biz_chats WHERE chat_id=?",
+                                  (chat_id,)).fetchone()
+            if not row or row[0] != owner_id:
+                return None
+            return self.db.execute("""
+                SELECT message_id, from_id, from_name, text, media_type, file_id, date
+                FROM biz_messages WHERE chat_id=?
+                ORDER BY date DESC, message_id DESC
+                LIMIT ? OFFSET ?
+            """, (chat_id, limit, offset)).fetchall()
+
+    # существующие методы Store с локом
+    def set_alias(self, viewer, target, name):
+        with self.lock, self.db:
+            self.db.execute("INSERT OR REPLACE INTO aliases VALUES (?, ?, ?)",
+                            (viewer, target, name))
+
+    def alias(self, viewer, target):
+        with self.lock:
+            row = self.db.execute("SELECT name FROM aliases WHERE viewer=? AND target=?",
+                                  (viewer, target)).fetchone()
+            return row[0] if row else None
+
+    def migrate(self):
+        with self.lock:
+            for scope, pet in self.all():
+                if not scope.startswith("biz:"):
+                    continue
+                key = pair_key(*scope.split(":")[1:])
+                other = self.get(key)
+                if not other or pet.get("cares", 0) > other.get("cares", 0):
+                    self.save(key, pet)
+                self.delete(scope)
+
+    def get(self, scope):
+        with self.lock:
+            row = self.db.execute("SELECT data FROM pets WHERE scope=?", (scope,)).fetchone()
+            return json.loads(row[0]) if row else None
+
+    def save(self, scope, pet):
+        with self.lock, self.db:
+            self.db.execute("INSERT OR REPLACE INTO pets VALUES (?, ?)",
+                            (scope, json.dumps(pet, ensure_ascii=False)))
+
+    def all(self):
+        with self.lock:
+            rows = self.db.execute("SELECT scope, data FROM pets").fetchall()
+            return [(scope, json.loads(data)) for scope, data in rows]
+
+    def delete(self, scope):
+        with self.lock, self.db:
+            self.db.execute("DELETE FROM pets WHERE scope=?", (scope,))
+
+
+# ---------- логика питомца (без изменений) ----------
+def clamp(value):
+    return max(0.0, min(100.0, value))
+
+
+def new_pet(name, now):
+    return {"name": name, "species": None, "food": 60, "joy": 70, "clean": 90,
+            "cares": 0, "updated": now, "last": {}, "today": {"day": 0, "ids": []}}
+
+
+def day_of(now):
+    return int((now + TZ_HOURS * 3600) // 86400)
+
+
+def tick(pet, now):
+    hours = max(0, now - pet["updated"]) / 3600
+    pet["updated"] = now
+    pet.setdefault("cares", 0)
+    if pet["species"] and pet["species"] != "cat":
+        pet["species"] = "cat"
+        pet.pop("photo", None)
+    if pet.get("today", {}).get("day") != day_of(now):
+        pet["today"] = {"day": day_of(now), "ids": []}
+    for key, speed in DECAY_PER_HOUR.items():
+        pet[key] = clamp(pet[key] - speed * hours)
+
+
+def act(pet, action, user, now):
+    if action == "feed" and pet["food"] >= 95:
+        return False, "Я сыт, больше не влезет!"
+    changes, cooldown, phrase = ACTIONS[action]
+    left = cooldown - (now - pet["last"].get(action, 0))
+    if left > 0:
+        return False, f"Подожди ещё {int(left) + 1} сек."
+    pet["last"][action] = now
+    for key, delta in changes.items():
+        pet[key] = clamp(pet[key] + delta)
+    pet["cares"] += 1
+    if user["id"] not in pet["today"]["ids"]:
+        pet["today"]["ids"].append(user["id"])
+    return True, phrase.format(who=label(pet, user))
+
+
+def stage(pet):
+    cares = pet.get("cares", 0)
+    return "Малыш" if cares < 10 else "Подросток" if cares < 40 else "Взрослый"
+
+
+def bar(value):
+    filled = round(value * 8 / 100)
+    return "▰" * filled + "▱" * (8 - filled)
+
+
+def mood(pet, people):
+    waiting = [label(pet, p) for p in people if p["id"] not in pet["today"]["ids"]]
+    who = waiting[0] if waiting else None
+    if pet["food"] < 30:
+        return f"{who}, покормишь меня?" if who else "Хочу кушать"
+    if pet["clean"] < 30:
+        return f"{who}, помоешь меня?" if who else "Хочу купаться"
+    if pet["joy"] < 30:
+        return f"{who}, поиграешь со мной?" if who else "Мне скучно…"
+    return f"{who}, я жду тебя" if who else "Мне с вами хорошо!"
+
+
+def card(pet, people, note=""):
+    today = marks(pet, pet["today"]["ids"], people)
+    return (f"<b>{html.escape(pet['name'])}</b>\n"
+            f"<blockquote>{html.escape(note or mood(pet, people))}</blockquote>\n"
+            f"Сытость  {bar(pet['food'])}\n"
+            f"Радость  {bar(pet['joy'])}\n"
+            f"Чистота  {bar(pet['clean'])}\n"
+            f"Сегодня: {today}\n"
+            f"<i>{stage(pet)}</i>")
+
+
+def button(text, data):
+    return {"text": text, "callback_data": data}
+
+
+CARE_KEYBOARD = {"inline_keyboard": [
+    [button("🍎 Покормить", "feed"), button("🎾 Поиграть", "play")],
+    [button("🫧 Помыть", "wash"), button("🤍 Погладить", "pet")],
+]}
+EGG_KEYBOARD = {"inline_keyboard": [[button("🔥 Погреть", "warm")]]}
+RELEASE_KEYBOARD = {"inline_keyboard": [[
+    button("Да, отпустить", "release:yes"), button("Отмена", "show")]]}
+
+
+def visible(text):
+    blank = "\u115f\u1160\u3164\uffa0\u2800"
+    return any(unicodedata.category(c)[0] in "LNPS" and c not in blank for c in text)
+
+
+def label(pet, person):
+    name = pet.get("nicks", {}).get(str(person["id"])) or person.get("first_name", "")
+    return name if visible(name) else "Друг"
+
+
+def marks(pet, ids, people):
+    return " · ".join(f"{'✅' if p['id'] in ids else '⏳'} {html.escape(label(pet, p))}"
+                      for p in people)
+
+
+def egg_text(pet, people):
+    warm = pet.get("warm", [])
+    cold = [p for p in people if p["id"] not in warm]
+    ask = (f"{html.escape(label(pet, cold[0]))}, согрей яйцо," if warm and cold
+           else "Согрейте его вдвоём," if len(people) > 1 else "Согрей его,")
+    return (f"<b>{html.escape(pet['name'])}</b>\n{ask}\nи кто-то вылупится.\n"
+            f"{marks(pet, warm, people)}")
+
+
+class Bot:
+    def __init__(self, api, store, clock=time.time, draw=draw_pet):
+        self.api = api
+        self.store = store
+        self.clock = clock
+        self.draw = draw
+        self.connections = {}
+        self.egg_photo = None
+        self.seen = {}
+
+    def duplicate(self, scope, message):
+        if not message.get("business_connection_id"):
+            return False
+        now = self.clock()
+        self.seen = {k: v for k, v in self.seen.items() if now - v[1] < 3600}
+        key = (scope, message.get("from", {}).get("id"), message.get("date"),
+               message.get("text"))
+        connection = message["business_connection_id"]
+        first = self.seen.setdefault(key, (connection, now))[0]
+        return first != connection
+
+    def connection(self, conn_id):
+        if conn_id not in self.connections:
+            self.connections[conn_id] = self.api.call(
+                "getBusinessConnection", business_connection_id=conn_id)
+        return self.connections[conn_id]
+
+    def context(self, message):
+        chat = message["chat"]
+        partner = {"id": chat["id"], "first_name": chat.get("first_name", "Друг")}
+        conn_id = message.get("business_connection_id")
+        if not conn_id:
+            if chat["type"] != "private":
+                return None
+            return f"bot:{chat['id']}", None, [partner]
+        conn = self.connection(conn_id)
+        if not conn.get("is_enabled") or not conn.get("rights", {}).get("can_reply"):
+            return None
+        owner = {"id": conn["user"]["id"],
+                 "first_name": conn["user"].get("first_name", "Я")}
+        seen = " ".join(filter(None, (chat.get("first_name"), chat.get("last_name"))))
+        if visible(seen) and owner["id"] != partner["id"] and not message.get("reminder"):
+            self.store.set_alias(owner["id"], partner["id"], seen)
+        owner["first_name"] = (self.store.alias(partner["id"], owner["id"])
+                               or owner["first_name"])
+        partner["first_name"] = (self.store.alias(owner["id"], partner["id"])
+                                 or partner["first_name"])
+        return pair_key(owner["id"], chat["id"]), conn_id, [owner, partner]
+
+    def send(self, chat_id, conn_id, text, markup=None):
+        self.api.call("sendMessage", chat_id=chat_id, business_connection_id=conn_id,
+                      text=text, parse_mode="HTML", reply_markup=markup)
+
+    def send_egg(self, chat_id, conn_id, pet, people):
+        common = {"chat_id": chat_id, "business_connection_id": conn_id,
+                  "caption": egg_text(pet, people), "parse_mode": "HTML",
+                  "reply_markup": EGG_KEYBOARD}
+        if self.egg_photo:
+            return self.api.call("sendPhoto", photo=self.egg_photo, **common)
+        image = self.draw("egg")
+        if image:
+            sent = self.api.upload_photo(image, **common)
+            self.egg_photo = sent["photo"][-1]["file_id"]
+            return
+        self.send(chat_id, conn_id, egg_text(pet, people), EGG_KEYBOARD)
+
+    def show(self, chat_id, conn_id, scope, pet, people, note="", redraw=False):
+        common = {"chat_id": chat_id, "business_connection_id": conn_id,
+                  "caption": card(pet, people, note), "parse_mode": "HTML",
+                  "reply_markup": CARE_KEYBOARD}
+        if pet.get("photo") and not redraw:
+            return self.api.call("sendPhoto", photo=pet["photo"], **common)
+        image = self.draw(pet["species"])
+        if image:
+            sent = self.api.upload_photo(image, **common)
+            pet["photo"] = sent["photo"][-1]["file_id"]
+            return self.store.save(scope, pet)
+        if pet.get("photo"):
+            return self.api.call("sendPhoto", photo=pet["photo"], **common)
+        self.send(chat_id, conn_id, card(pet, people, note), CARE_KEYBOARD)
+
+    def hatch(self, message, conn_id, scope, pet, people):
+        note = f"Привет! Я {pet['name']}!"
+        image = self.draw(pet["species"]) if "photo" in message else None
+        if image:
+            sent = self.api.upload_photo(
+                image, method="editMessageMedia", field="pet",
+                chat_id=message["chat"]["id"], message_id=message["message_id"],
+                business_connection_id=conn_id, reply_markup=CARE_KEYBOARD,
+                media={"type": "photo", "media": "attach://pet",
+                       "caption": card(pet, people, note), "parse_mode": "HTML"})
+            pet["photo"] = sent["photo"][-1]["file_id"]
+            self.store.save(scope, pet)
+        elif "photo" in message:
+            self.edit(message, conn_id, card(pet, people, note), CARE_KEYBOARD)
+        else:
+            self.edit(message, conn_id, "🐣 Скорлупа треснула!")
+            self.show(message["chat"]["id"], conn_id, scope, pet, people, note)
+
+    def handle(self, update):
+        if "business_connection" in update:
+            conn = update["business_connection"]
+            self.connections[conn["id"]] = conn
+        elif "business_message" in update:
+            self.on_message(update["business_message"])
+        elif "message" in update:
+            self.on_message(update["message"])
+        elif "callback_query" in update:
+            self.on_callback(update["callback_query"])
+
+    # === NEW === открыть мини-апп
+    def handle_browser(self, message):
+        chat = message["chat"]
+        conn_id = message.get("business_connection_id")
+        if chat["type"] != "private" or conn_id:
+            return self.send(chat["id"], conn_id,
+                             "Команда работает только в личке с ботом.")
+        public_url = os.getenv("PUBLIC_URL", "").strip()
+        if not public_url:
+            return self.send(chat["id"], None,
+                             "⚠️ PUBLIC_URL не настроен.\n"
+                             "Добавь переменную окружения PUBLIC_URL с адресом бота.")
+        url = public_url.rstrip("/") + "/webapp/"
+        self.send(chat["id"], None,
+                  "📱 <b>Переписки</b>\nНажми кнопку, чтобы открыть просмотр:",
+                  {"inline_keyboard": [[
+                      {"text": "📱 Открыть переписки", "web_app": {"url": url}}
+                  ]]})
+
+    def on_message(self, message):
+        if message.get("sender_business_bot"):
+            return
+
+        # === NEW === сохраняем ВСЕ бизнес-сообщения
+        if message.get("business_connection_id"):
+            try:
+                conn = self.connection(message["business_connection_id"])
+                if conn and conn.get("is_enabled"):
+                    owner = conn["user"]
+                    owner_name = " ".join(filter(None, (owner.get("first_name"),
+                                                        owner.get("last_name")))) or "Я"
+                    self.store.save_biz_message(
+                        message, message["business_connection_id"], owner["id"], owner_name)
+            except (TelegramError, OSError) as e:
+                log.warning("Не сохранил бизнес-сообщение: %s", e)
+
+        parts = message.get("text", "").strip().split(maxsplit=1)
+        if not parts:
+            return
+        command = parts[0].lower().split("@")[0]
+        if command.startswith("."):
+            command = "/" + command[1:]
+        arg = parts[1].strip()[:24] if len(parts) > 1 else ""
+
+        # === NEW === /browser обрабатываем до всего остального
+        if command in BROWSER_COMMANDS and not arg:
+            return self.handle_browser(message)
+
+        naming = command in NEW_COMMANDS or (command in ("/имя", "/ник") and arg)
+        naming = naming or (arg and COMMANDS.get(command) == "show")
+        if not naming and (command not in COMMANDS or arg):
+            return
+        ctx = self.context(message)
+        if not ctx:
+            return
+        scope, conn_id, people = ctx
+        if self.duplicate(scope, message):
+            return
+        chat_id, now = message["chat"]["id"], self.clock()
+        action = COMMANDS.get(command)
+        if action == "help":
+            return self.send(chat_id, conn_id, HELP)
+        pet = self.store.get(scope)
+
+        sender = message.get("from", people[0])
+        if command == "/ник":
+            if not pet:
+                return self.send(chat_id, conn_id, "Сначала заведите питомца: .питомец")
+            others = [p for p in people if p["id"] != sender["id"]]
+            target = others[0] if others else people[0]
+            pet.setdefault("nicks", {})[str(target["id"])] = arg
+            self.store.save(scope, pet)
+            return self.send(chat_id, conn_id, f"📇 Записал: <b>{html.escape(arg)}</b>")
+        if command == "/имя":
+            pet = pet or new_pet("Барсик", now)
+            pet.update(chat=message["chat"], conn=conn_id)
+            return self.offer_name(chat_id, conn_id, scope, pet, sender, arg)
+        if not pet or not pet["species"]:
+            if command not in NEW_COMMANDS and action != "show":
+                return
+            if not pet:
+                pet = new_pet(arg or "Барсик", now)
+            pet.update(chat=message["chat"], conn=conn_id)
+            self.store.save(scope, pet)
+            return self.send_egg(chat_id, conn_id, pet, people)
+        pet.update(chat=message["chat"], conn=conn_id)
+
+        if arg and action == "show":
+            return self.offer_name(chat_id, conn_id, scope, pet, sender, arg)
+        tick(pet, now)
+        note, redraw = "", False
+        if action == "quiet":
+            pet["quiet"] = not pet.get("quiet")
+            self.store.save(scope, pet)
+            return self.send(chat_id, conn_id, "🔕 Питомец больше не пишет сам."
+                             if pet["quiet"] else "🔔 Питомец снова будет писать сам.")
+        if action == "release":
+            return self.send(chat_id, conn_id,
+                             f"Точно отпустить {html.escape(pet['name'])}?",
+                             RELEASE_KEYBOARD)
+        elif action == "redraw":
+            if now - pet["last"].get("redraw", 0) < 600:
+                note = "Новый портрет можно раз в 10 минут."
+            else:
+                pet["last"]["redraw"], redraw = now, True
+        elif action in ACTIONS:
+            note = act(pet, action, sender, now)[1]
+        self.store.save(scope, pet)
+        self.show(chat_id, conn_id, scope, pet, people, note, redraw)
+        if redraw and ai_picture.error:
+            self.send(chat_id, conn_id, "ИИ-картинка не получилась: "
+                      f"{html.escape(ai_picture.error)}. Поставил обычную.")
+
+    def offer_name(self, chat_id, conn_id, scope, pet, sender, name):
+        if not conn_id:
+            pet["name"] = name
+            self.store.save(scope, pet)
+            return self.send(chat_id, conn_id, f"Теперь меня зовут {html.escape(name)}!")
+        number = pet.get("offers", 0) + 1
+        pet["offers"] = number
+        pet["offer"] = {"name": name, "by": sender["id"], "n": number}
+        self.store.save(scope, pet)
+        self.send(chat_id, conn_id,
+                  f"✏️ {html.escape(label(pet, sender))} предлагает назвать "
+                  f"питомца <b>{html.escape(name)}</b>",
+                  {"inline_keyboard": [[button("✅ Принять", f"name:yes:{number}"),
+                                        button("❌ Отказаться", f"name:no:{number}")]]})
+
+    def on_name_answer(self, query, message, conn_id, scope, pet, data, user):
+        _, verdict, number = data.split(":")
+        offer = pet.get("offer")
+        if not offer or str(offer["n"]) != number:
+            return self.answer(query, "Это предложение уже неактуально")
+        if user["id"] == offer["by"]:
+            return self.answer(query, "Ответить должен второй 🙂")
+        name = html.escape(offer["name"])
+        if verdict == "yes":
+            pet["name"] = offer["name"]
+            text = f"✅ Принято! Теперь питомца зовут <b>{name}</b>."
+        else:
+            text = f"❌ Имя <b>{name}</b> отклонено."
+        del pet["offer"]
+        self.store.save(scope, pet)
+        self.answer(query)
+        self.edit(message, conn_id, text)
+
+    def remind(self):
+        now = self.clock()
+        if int((now / 3600 + TZ_HOURS) % 24) not in NAG_HOURS:
+            return
+        for scope, pet in self.store.all():
+            if not pet["species"] or pet.get("quiet") or "chat" not in pet:
+                continue
+            if now - pet.get("nag", 0) < NAG_EVERY:
+                continue
+            tick(pet, now)
+            if min(pet[k] for k in DECAY_PER_HOUR) >= 30:
+                continue
+            pet["nag"] = now
+            self.store.save(scope, pet)
+            try:
+                ctx = self.context({"chat": pet["chat"],
+                                    "business_connection_id": pet["conn"],
+                                    "reminder": True})
+                if ctx:
+                    _, conn_id, people = ctx
+                    self.show(pet["chat"]["id"], conn_id, scope, pet, people)
+            except (TelegramError, OSError) as e:
+                log.info("Напоминание не ушло: %s", e)
+
+    def answer(self, query, text=None):
+        try:
+            self.api.call("answerCallbackQuery", callback_query_id=query["id"], text=text)
+        except TelegramError as e:
+            log.info("answerCallbackQuery: %s", e)
+
+    def on_callback(self, query):
+        message = query.get("message")
+        if not message or "chat" not in message:
+            return self.answer(query)
+        ctx = self.context(message)
+        if not ctx:
+            return self.answer(query, "У бота нет права отвечать в этом чате")
+        scope, conn_id, people = ctx
+        data, user, now = query.get("data", ""), query["from"], self.clock()
+        pet = self.store.get(scope)
+        if not pet:
+            return self.answer(query, "Питомца нет. Напишите .питомец")
+
+        pet.update(chat=message["chat"], conn=conn_id)
+        if data.startswith("name:"):
+            return self.on_name_answer(query, message, conn_id, scope, pet, data, user)
+        if data in ("warm", "hatch"):
+            if pet["species"]:
+                return self.answer(query, "Уже вылупился!")
+            warm = pet.setdefault("warm", [])
+            if user["id"] not in [p["id"] for p in people]:
+                return self.answer(query)
+            if user["id"] in warm:
+                return self.answer(query, "Ты уже греешь 🔥 Теперь очередь второго")
+            warm.append(user["id"])
+            if len(warm) < len(people):
+                self.store.save(scope, pet)
+                self.answer(query, "Теплее! 🔥")
+                return self.edit(message, conn_id, egg_text(pet, people), EGG_KEYBOARD)
+            self.answer(query, "Трещит… 🐣")
+            tick(pet, now)
+            pet["species"] = random.choice(list(SPECIES))
+            self.store.save(scope, pet)
+            return self.hatch(message, conn_id, scope, pet, people)
+        if not pet["species"]:
+            return self.answer(query)
+
+        if data == "release:yes":
+            self.store.delete(scope)
+            self.edit(message, conn_id,
+                      f"👋 {html.escape(pet['name'])} отправился в путешествие.")
+            return self.answer(query)
+        tick(pet, now)
+        toast = note = None
+        if data in ACTIONS:
+            done, note = act(pet, data, user, now)
+            toast = note
+            if not done:
+                return self.answer(query, toast)
+        elif data != "show":
+            return self.answer(query)
+        self.store.save(scope, pet)
+        self.answer(query, toast)
+        self.edit(message, conn_id, card(pet, people, note or ""), CARE_KEYBOARD)
+
+    def edit(self, message, conn_id, text, markup=None):
+        method, field = (("editMessageCaption", "caption") if "photo" in message
+                         else ("editMessageText", "text"))
+        try:
+            self.api.call(method, chat_id=message["chat"]["id"],
+                          message_id=message["message_id"],
+                          business_connection_id=conn_id, parse_mode="HTML",
+                          reply_markup=markup, **{field: text})
+        except TelegramError as e:
+            if "not modified" not in e.description:
+                raise
+
+
+# ==================== NEW: HTTP API + статика Mini App ====================
+def verify_init_data(init_data: str, bot_token: str):
+    """Проверка initData Mini App по HMAC-SHA256. Возвращает dict user или None."""
+    try:
+        params = dict(p.split("=", 1) for p in init_data.split("&"))
+        hash_val = params.pop("hash", None)
+        if not hash_val:
+            return None
+        data_check = "\n".join(f"{k}={urllib.parse.unquote(v)}"
+                               for k, v in sorted(params.items()))
+        # NB: Telegram не требует urldecode внутри data_check_string для
+        # большинства полей, но консистентно работает именно так:
+        data_check = "\n".join(f"{k}={v}" for k, v in sorted(params.items()))
+        secret = hmac.new(b"WebAppData", bot_token.encode(), hashlib.sha256).digest()
+        expected = hmac.new(secret, data_check.encode(), hashlib.sha256).hexdigest()
+        if not hmac.compare_digest(expected, hash_val):
+            return None
+        return json.loads(params.get("user", "{}"))
+    except Exception:
+        return None
+
+
+class ApiHandler(BaseHTTPRequestHandler):
+    bot_ref = None  # Bot
+
+    def log_message(self, fmt, *args):
+        log.debug("HTTP: " + fmt, *args)
+
+    def _send_json(self, data, status=200):
+        body = json.dumps(data, ensure_ascii=False).encode()
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("Access-Control-Allow-Headers", "X-Telegram-Init-Data")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_OPTIONS(self):
+        self.send_response(204)
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("Access-Control-Allow-Methods", "GET, OPTIONS")
+        self.send_header("Access-Control-Allow-Headers", "X-Telegram-Init-Data")
+        self.end_headers()
+
+    def do_GET(self):
+        parsed = urllib.parse.urlparse(self.path)
+        path = parsed.path
+        query = urllib.parse.parse_qs(parsed.query)
+        if path in ("/", "/health"):
+            return self._send_json({"ok": True})
+        if path.startswith("/webapp/"):
+            return self._serve_static(path[len("/webapp/"):] or "index.html")
+        if path == "/api/chats":
+            return self._api_chats()
+        if path == "/api/messages":
+            return self._api_messages(query)
+        self._send_json({"error": "not found"}, 404)
+
+    def _auth_user(self):
+        init_data = self.headers.get("X-Telegram-Init-Data", "")
+        if not init_data:
+            self._send_json({"error": "unauthorized"}, 401)
+            return None
+        user = verify_init_data(init_data, self.bot_ref.api.token)
+        if not user:
+            self._send_json({"error": "invalid initData"}, 401)
+            return None
+        return user
+
+    def _api_chats(self):
+        user = self._auth_user()
+        if not user:
+            return
+        rows = self.bot_ref.store.list_biz_chats(user["id"])
+        self._send_json({"chats": [
+            {"chat_id": r[0], "partner_name": r[1], "last_seen": r[2],
+             "count": r[3], "last_text": r[4]}
+            for r in rows
+        ]})
+
+    def _api_messages(self, query):
+        user = self._auth_user()
+        if not user:
+            return
+        try:
+            chat_id = int(query.get("chat_id", ["0"])[0])
+            limit = min(500, int(query.get("limit", ["200"])[0]))
+            offset = int(query.get("offset", ["0"])[0])
+        except ValueError:
+            return self._send_json({"error": "bad args"}, 400)
+        rows = self.bot_ref.store.list_biz_messages(chat_id, user["id"], limit, offset)
+        if rows is None:
+            return self._send_json({"error": "forbidden"}, 403)
+        self._send_json({"messages": [
+            {"message_id": r[0], "from_id": r[1], "from_name": r[2],
+             "text": r[3], "media_type": r[4], "file_id": r[5], "date": r[6]}
+            for r in rows
+        ]})
+
+    def _serve_static(self, rel_path):
+        if ".." in rel_path or rel_path.startswith("/"):
+            return self._send_json({"error": "bad path"}, 400)
+        base = os.path.join(APP_DIR, "webapp")
+        full = os.path.normpath(os.path.join(base, rel_path))
+        if not full.startswith(base) or not os.path.isfile(full):
+            return self._send_json({"error": "not found"}, 404)
+        with open(full, "rb") as f:
+            content = f.read()
+        ext = os.path.splitext(full)[1].lower()
+        ctype = {".html": "text/html; charset=utf-8",
+                 ".js": "application/javascript; charset=utf-8",
+                 ".css": "text/css; charset=utf-8",
+                 ".json": "application/json",
+                 ".png": "image/png",
+                 ".jpg": "image/jpeg",
+                 ".svg": "image/svg+xml"}.get(ext, "application/octet-stream")
+        self.send_response(200)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(content)))
+        self.end_headers()
+        self.wfile.write(content)
+
+
+def start_http_server(bot, port):
+    ApiHandler.bot_ref = bot
+    server = HTTPServer(("0.0.0.0", port), ApiHandler)
+    Thread(target=server.serve_forever, daemon=True).start()
+    return server
+
+
+def main():
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    log.info("Ключ картинок: %s", "задан" if IMAGE_KEY else "не задан")
+    missing = [n for n in ("egg", *SPECIES) if not os.path.isfile(picture_path(n))]
+    if missing:
+        log.warning("Не хватает картинок: %s", ", ".join(missing))
+    token = os.getenv("BOT_TOKEN") or os.getenv("TELEGRAM_BOT_TOKEN")
+    if not token:
+        raise SystemExit("Задайте переменную окружения BOT_TOKEN (токен из @BotFather)")
+
+    api = Telegram(token)
+    store = Store(DB_PATH)
+    bot = Bot(api, store)
+    me = api.call("getMe")
+    log.info("Запущен @%s", me["username"])
+    if not me.get("can_connect_to_business"):
+        log.warning("Включите Business Mode (Secretary Mode) у бота в @BotFather")
+
+    # === NEW === HTTP API + Mini App
+    port = int(os.getenv("PORT", "0"))
+    if port > 0:
+        start_http_server(bot, port)
+        log.info("HTTP сервер слушает :%d", port)
+    else:
+        log.warning("PORT не задан — мини-приложение недоступно")
+
+    # === NEW === меню команд
+    try:
+        api.call("setMyCommands", commands=[
+            {"command": "browser", "description": "📱 Переписки"},
+            {"command": "pet", "description": "🐾 Показать питомца"},
+            {"command": "help", "description": "❓ Помощь"},
+        ])
+    except (TelegramError, OSError) as e:
+        log.warning("setMyCommands: %s", e)
+
+    offset = None
+    while True:
+        try:
+            updates = api.call("getUpdates", offset=offset, timeout=50, allowed_updates=[
+                "message", "callback_query", "business_connection", "business_message"])
+        except Exception as e:
+            log.error("getUpdates: %s", e)
+            time.sleep(5)
+            continue
+        for update in updates:
+            offset = update["update_id"] + 1
+            try:
+                bot.handle(update)
+            except Exception:
+                log.exception("Ошибка в обновлении %s", update["update_id"])
+        try:
+            bot.remind()
+        except Exception:
+            log.exception("Ошибка в напоминаниях")
+
+
+if __name__ == "__main__":
+    main()
