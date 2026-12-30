@@ -809,14 +809,10 @@ class Bot:
 def verify_init_data(init_data: str, bot_token: str):
     """Проверка initData Mini App по HMAC-SHA256. Возвращает dict user или None."""
     try:
-        params = dict(p.split("=", 1) for p in init_data.split("&"))
+                params = dict(urllib.parse.parse_qsl(init_data, keep_blank_values=True))
         hash_val = params.pop("hash", None)
         if not hash_val:
             return None
-        data_check = "\n".join(f"{k}={urllib.parse.unquote(v)}"
-                               for k, v in sorted(params.items()))
-        # NB: Telegram не требует urldecode внутри data_check_string для
-        # большинства полей, но консистентно работает именно так:
         data_check = "\n".join(f"{k}={v}" for k, v in sorted(params.items()))
         secret = hmac.new(b"WebAppData", bot_token.encode(), hashlib.sha256).digest()
         expected = hmac.new(secret, data_check.encode(), hashlib.sha256).hexdigest()
