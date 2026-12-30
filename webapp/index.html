@@ -5,21 +5,27 @@
 <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
 <title>Переписки</title>
 <script src="https://telegram.org/js/telegram-web-app.js"></script>
-<link rel="stylesheet" href="style.css?v=7">
+<link rel="stylesheet" href="style.css?v=9">
 </head>
 <body>
-<div id="view-chats" class="view active">
-  <div class="header"><h1>📱 Переписки</h1></div>
-  <div id="profile-card" class="profile"></div>
+<div id="view-owners" class="view active">
+  <div class="header"><h1>👥 Пользователи с ботом</h1></div>
+  <div id="owners-list" class="list"></div>
+</div>
+<div id="view-chats" class="view">
+  <div class="header">
+    <div class="back" id="btn-back-chats">← Назад</div>
+    <h1 id="owner-title">Переписки</h1>
+  </div>
   <div id="chats-list" class="list"></div>
 </div>
 <div id="view-messages" class="view">
   <div class="header">
-    <div class="back" id="btn-back">← Назад</div>
+    <div class="back" id="btn-back-messages">← Назад</div>
     <h1 id="chat-title">Чат</h1>
   </div>
   <div id="messages-list" class="messages"></div>
 </div>
-<script src="app.js?v=7"></script>
+<script src="app.js?v=9"></script>
 </body>
 </html>
