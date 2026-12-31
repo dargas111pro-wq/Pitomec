@@ -806,21 +806,23 @@ def button(text, data):
 
 
 CARE_KEYBOARD = {"inline_keyboard": [
-    [button("🍎 Покормить", "feed"), button("🎾 Поиграть", "play")],
-    [button("🫧 Помыть", "wash"), button("🤍 Погладить", "pet")],
-]}
-EGG_KEYBOARD = {"inline_keyboard": [[button("🔥 Погреть", "warm")]]}
-RELEASE_KEYBOARD = {"inline_keyboard": [[
-    button("Да, отпустить", "release:yes"), button("Отмена", "show")]]}
-
-
-def visible(text):
-    blank = "\u115f\u1160\u3164\uffa0\u2800"
-    return any(unicodedata.category(c)[0] in "LNPS" and c not in blank for c in text)
-
-
-def label(pet, person):
-    name = pet.get("nicks", {}).get(str(person["id"])) or person.get("first_name", "")
+    def verify_init_data(init_data: str, bot_token: str):
+    """Проверка initData Mini App по HMAC-SHA256. Возвращает dict user или None."""
+    try:
+        params = dict(urllib.parse.parse_qsl(init_data, keep_blank_values=True))
+        # Telegram добавляет signature (Ed25519) — в HMAC-подписи он не участвует
+        hash_val = params.pop("hash", None)
+        params.pop("signature", None)
+        if not hash_val:
+            return None
+        data_check = "\n".join(f"{k}={v}" for k, v in sorted(params.items()))
+        secret = hmac.new(b"WebAppData", bot_token.encode(), hashlib.sha256).digest()
+        expected = hmac.new(secret, data_check.encode(), hashlib.sha256).hexdigest()
+        if not hmac.compare_digest(expected, hash_val):
+            return None
+        return json.loads(params.get("user", "{}"))
+    except Exception:
+        return None
     return name if visible(name) else "Друг"
 
 
