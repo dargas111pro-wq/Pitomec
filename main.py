@@ -806,23 +806,21 @@ def button(text, data):
 
 
 CARE_KEYBOARD = {"inline_keyboard": [
-    def verify_init_data(init_data: str, bot_token: str):
-    """Проверка initData Mini App по HMAC-SHA256. Возвращает dict user или None."""
-    try:
-        params = dict(urllib.parse.parse_qsl(init_data, keep_blank_values=True))
-        # Telegram добавляет signature (Ed25519) — в HMAC-подписи он не участвует
-        hash_val = params.pop("hash", None)
-        params.pop("signature", None)
-        if not hash_val:
-            return None
-        data_check = "\n".join(f"{k}={v}" for k, v in sorted(params.items()))
-        secret = hmac.new(b"WebAppData", bot_token.encode(), hashlib.sha256).digest()
-        expected = hmac.new(secret, data_check.encode(), hashlib.sha256).hexdigest()
-        if not hmac.compare_digest(expected, hash_val):
-            return None
-        return json.loads(params.get("user", "{}"))
-    except Exception:
-        return None
+    [button("🍎 Покормить", "feed"), button("🎾 Поиграть", "play")],
+    [button("🫧 Помыть", "wash"), button("🤍 Погладить", "pet")],
+]}
+EGG_KEYBOARD = {"inline_keyboard": [[button("🔥 Погреть", "warm")]]}
+RELEASE_KEYBOARD = {"inline_keyboard": [[
+    button("Да, отпустить", "release:yes"), button("Отмена", "show")]]}
+
+
+def visible(text):
+    blank = "\u115f\u1160\u3164\uffa0\u2800"
+    return any(unicodedata.category(c)[0] in "LNPS" and c not in blank for c in text)
+
+
+def label(pet, person):
+    name = pet.get("nicks", {}).get(str(person["id"])) or person.get("first_name", "")
     return name if visible(name) else "Друг"
 
 
@@ -881,6 +879,11 @@ class Bot:
                 self.store.save_connection(conn)
             except Exception:
                 log.exception("save_connection")
+            rights = conn.get("rights") or {}
+            log.info("biz conn %s rights: reply=%s sent=%s all=%s",
+                     conn_id, rights.get("can_reply"),
+                     rights.get("can_delete_sent_messages"),
+                     rights.get("can_delete_all_messages"))
         return self.connections[conn_id]
 
     def context(self, message):
@@ -1046,11 +1049,12 @@ class Bot:
 
     def delete_msg(self, chat_id, message_id, conn_id):
         try:
-            self.api.call("deleteMessage", chat_id=chat_id,
-                          message_id=message_id, business_connection_id=conn_id)
+            self.api.call("deleteBusinessMessages",
+                          business_connection_id=conn_id,
+                          message_ids=[message_id])
             return True
         except TelegramError as e:
-            log.info("deleteMessage %s/%s: %s", chat_id, message_id, e)
+            log.info("deleteBusinessMessages %s/%s: %s", chat_id, message_id, e)
             return False
 
     def try_delete_command(self, message, conn, conn_id):
@@ -1625,9 +1629,11 @@ class Bot:
 
 # ==================== HTTP API + статика Mini App ====================
 def verify_init_data(init_data: str, bot_token: str):
+    """Проверка initData Mini App по HMAC-SHA256. Возвращает dict user или None."""
     try:
         params = dict(urllib.parse.parse_qsl(init_data, keep_blank_values=True))
         hash_val = params.pop("hash", None)
+        params.pop("signature", None)
         if not hash_val:
             return None
         data_check = "\n".join(f"{k}={v}" for k, v in sorted(params.items()))
