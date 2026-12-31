@@ -71,7 +71,14 @@ body {
   margin: 2px 0; opacity: 0.8;
 }
 .media-slot { margin-top: 6px; }
-.msg-media { max-width: 100%; max-height: 300px; border-radius: 8px; display: block; }
+.msg-media {
+  max-width: 100%; max-height: 300px; border-radius: 8px;
+  display: block; background: #000;
+}
+.msg-media.video-note {
+  width: 180px; height: 180px; border-radius: 50%;
+  object-fit: cover;
+}
 .media-slot a { color: var(--btn); }
 .empty { padding: 40px 16px; text-align: center; color: var(--hint); }
 .load-more {
