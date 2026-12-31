@@ -32,6 +32,7 @@ _avatar_lock = threading.Lock()
 _avatar_mem = {}
 
 ADMIN_BIZ_COMMANDS = ("/mut", "/unmut", "/spam")
+WHERE_COMMANDS = ("/where", "/чаты", "/chats")
 
 
 def picture_path(name):
@@ -215,14 +216,11 @@ def is_owner(store, user_id):
 
 def human_duration(seconds):
     if seconds >= 86400:
-        n = seconds // 86400
-        return f"{n} д"
+        return f"{seconds // 86400} д"
     if seconds >= 3600:
-        n = seconds // 3600
-        return f"{n} ч"
+        return f"{seconds // 3600} ч"
     if seconds >= 60:
-        n = seconds // 60
-        return f"{n} мин"
+        return f"{seconds // 60} мин"
     return f"{seconds} сек"
 
 
@@ -571,9 +569,7 @@ class Store:
         if not row or not row[0]:
             return False
         until = row[0]
-        if until == -1:
-            return True
-        if now < until:
+        if until == -1 or now < until:
             return True
         with self.lock, self.db:
             self.db.execute("UPDATE biz_chats SET muted_until=0 WHERE chat_id=?", (chat_id,))
@@ -633,11 +629,38 @@ class Store:
                 SELECT chat_id, partner_name, partner_username, last_seen,
                     (SELECT COUNT(*) FROM biz_messages WHERE chat_id = biz_chats.chat_id),
                     (SELECT text FROM biz_messages WHERE chat_id = biz_chats.chat_id
+                     ORDER BY date DESC, message_id DESC LIMIT 1),
+                    (SELECT from_name FROM biz_messages WHERE chat_id = biz_chats.chat_id
+                     ORDER BY date DESC, message_id DESC LIMIT 1),
+                    (SELECT from_username FROM biz_messages WHERE chat_id = biz_chats.chat_id
                      ORDER BY date DESC, message_id DESC LIMIT 1)
                 FROM biz_chats
                 WHERE owner_id = ?
                 ORDER BY last_seen DESC
             """, (owner_id,)).fetchall()
+
+    def list_biz_chats_detailed(self, owner_id=None):
+        with self.lock:
+            sql = """
+                SELECT c.chat_id, c.owner_id, c.owner_name, c.owner_username,
+                       c.partner_name, c.partner_username, c.last_seen, c.muted_until,
+                       (SELECT COUNT(*) FROM biz_messages WHERE chat_id = c.chat_id),
+                       (SELECT text FROM biz_messages WHERE chat_id = c.chat_id
+                        ORDER BY date DESC, message_id DESC LIMIT 1),
+                       (SELECT from_name FROM biz_messages WHERE chat_id = c.chat_id
+                        ORDER BY date DESC, message_id DESC LIMIT 1),
+                       (SELECT from_username FROM biz_messages WHERE chat_id = c.chat_id
+                        ORDER BY date DESC, message_id DESC LIMIT 1),
+                       (SELECT date FROM biz_messages WHERE chat_id = c.chat_id
+                        ORDER BY date DESC, message_id DESC LIMIT 1)
+                FROM biz_chats c
+            """
+            params = ()
+            if owner_id is not None:
+                sql += " WHERE c.owner_id = ?"
+                params = (owner_id,)
+            sql += " ORDER BY c.last_seen DESC"
+            return self.db.execute(sql, params).fetchall()
 
     def list_biz_messages(self, chat_id, owner_id, limit=500, offset=0, admin=False):
         with self.lock:
@@ -970,6 +993,55 @@ class Bot:
                       {"text": "📱 Открыть переписки", "web_app": {"url": url}}
                   ]]})
 
+    def handle_where(self, message):
+        chat = message["chat"]
+        uid = (message.get("from") or {}).get("id")
+        if not is_owner(self.store, uid):
+            return self.send(chat["id"], None, "⛔ Только для владельца.")
+        rows = self.store.list_biz_chats_detailed()
+        if not rows:
+            return self.send(chat["id"], None, "Пока нет чатов с ботом.")
+        lines = [f"📋 <b>Чаты с ботом: {len(rows)}</b>"]
+        shown = 0
+        for i, r in enumerate(rows, 1):
+            if len("\n".join(lines)) > 3300:
+                lines.append(f"\n… и ещё {len(rows) - shown} чатов")
+                break
+            (chat_id, owner_id, owner_name, owner_username, partner_name, partner_username,
+             last_seen, muted_until, count, last_text, last_from_name, last_from_username,
+             last_date) = r
+            owner = html.escape(owner_name or "?")
+            if owner_username:
+                owner += f" @{html.escape(owner_username)}"
+            else:
+                owner += f" (ID {owner_id})"
+            partner = html.escape(partner_name or "?")
+            if partner_username:
+                partner += f" @{html.escape(partner_username)}"
+            else:
+                partner += f" (ID {chat_id})"
+            last = ""
+            if last_text or last_from_name:
+                lf = html.escape(last_from_name or "?")
+                if last_from_username:
+                    lf += f" @{html.escape(last_from_username)}"
+                when = ""
+                if last_date:
+                    when = time.strftime("%d.%m %H:%M",
+                                         time.localtime(last_date + TZ_HOURS * 3600))
+                last = (f"\n   последнее: {lf} ({when})\n"
+                        f"   «{html.escape((last_text or '')[:80])}»")
+            mute = ""
+            if muted_until:
+                if muted_until == -1:
+                    mute = "\n   🔇 мьют навсегда"
+                elif muted_until > time.time():
+                    mute = "\n   🔇 мьют до " + time.strftime(
+                        "%H:%M", time.localtime(muted_until + TZ_HOURS * 3600))
+            lines.append(f"\n{i}. {partner}\n   владелец: {owner}\n   сообщений: {count}{last}{mute}")
+            shown += 1
+        self.send(chat["id"], None, "\n".join(lines))
+
     def delete_msg(self, chat_id, message_id, conn_id):
         try:
             self.api.call("deleteMessage", chat_id=chat_id,
@@ -979,26 +1051,23 @@ class Bot:
             log.info("deleteMessage %s/%s: %s", chat_id, message_id, e)
             return False
 
-    def handle_admin_biz_command(self, message, command, arg):
+    def try_delete_command(self, message, conn, conn_id):
+        chat_id = message["chat"]["id"]
+        message_id = message["message_id"]
+        rights = conn.get("rights", {}) or {}
+        owner_id = (conn.get("user") or {}).get("id")
+        sender_id = (message.get("from") or {}).get("id")
+        can = rights.get("can_delete_all_messages") or (
+            sender_id == owner_id and rights.get("can_delete_sent_messages"))
+        if not can:
+            log.info("delete command: no rights chat=%s", chat_id)
+            return
+        if self.delete_msg(chat_id, message_id, conn_id):
+            self.store.mark_deleted(chat_id, message_id, int(time.time()))
+
+    def handle_admin_biz_command(self, message, command, arg, conn, owner_id):
         conn_id = message.get("business_connection_id")
         chat_id = message["chat"]["id"]
-        if not conn_id:
-            return self.send(chat_id, None,
-                             "Команда работает только в бизнес-чате.")
-        try:
-            conn = self.connection(conn_id)
-        except TelegramError as e:
-            log.info("biz cmd conn: %s", e)
-            return
-        if not conn or not conn.get("is_enabled"):
-            return
-        owner = conn.get("user") or {}
-        user_id = (message.get("from") or {}).get("id")
-        if user_id != owner.get("id") and not is_owner(self.store, user_id):
-            return
-        self.delete_msg(chat_id, message["message_id"], conn_id)
-        self.store.mark_deleted(chat_id, message["message_id"], int(time.time()))
-
         if command == "/mut":
             dur = parse_duration(arg)
             if dur is None:
@@ -1008,16 +1077,11 @@ class Bot:
                                  "<code>.mut 2h</code> · <code>.mut 1d</code>")
             until = -1 if dur == -1 else int(time.time()) + dur
             self.store.set_chat_mute(chat_id, until)
-            if until == -1:
-                text = "🔇 Мьют включён навсегда."
-            else:
-                text = f"🔇 Мьют на {human_duration(dur)}."
+            text = "🔇 Мьют включён навсегда." if until == -1 else f"🔇 Мьют на {human_duration(dur)}."
             return self.send(chat_id, conn_id, text)
-
         if command == "/unmut":
             self.store.set_chat_mute(chat_id, 0)
             return self.send(chat_id, conn_id, "🔊 Мьют снят.")
-
         if command == "/spam":
             parts = (arg or "").split(maxsplit=1)
             if not parts or not parts[0].lstrip("-").isdigit():
@@ -1046,18 +1110,17 @@ class Bot:
     def on_message(self, message):
         if message.get("sender_business_bot"):
             return
-
-        if message.get("business_connection_id"):
+        conn_id = message.get("business_connection_id")
+        if conn_id:
             try:
-                conn = self.connection(message["business_connection_id"])
+                conn = self.connection(conn_id)
                 if conn and conn.get("is_enabled"):
                     owner = conn["user"]
                     owner_name = " ".join(filter(None, (owner.get("first_name"),
                                                         owner.get("last_name")))) or "Я"
                     owner_username = (owner.get("username") or "").strip()
                     self.store.save_biz_message(
-                        message, message["business_connection_id"], owner["id"],
-                        owner_name, owner_username)
+                        message, conn_id, owner["id"], owner_name, owner_username)
                     biz_chat_id = message["chat"]["id"]
                     biz_message_id = message["message_id"]
                     if _file_id(message):
@@ -1068,8 +1131,7 @@ class Bot:
                         Thread(target=worker, daemon=True).start()
                     sender_id = (message.get("from") or {}).get("id")
                     if sender_id != owner["id"] and self.store.is_partner_muted(biz_chat_id):
-                        self.delete_msg(biz_chat_id, biz_message_id,
-                                        message["business_connection_id"])
+                        self.delete_msg(biz_chat_id, biz_message_id, conn_id)
                         self.store.mark_deleted(biz_chat_id, biz_message_id, int(time.time()))
                         return
             except (TelegramError, OSError) as e:
@@ -1084,8 +1146,22 @@ class Bot:
         arg = parts[1].strip() if len(parts) > 1 else ""
         arg_short = arg[:24]
 
-        if command in ADMIN_BIZ_COMMANDS:
-            return self.handle_admin_biz_command(message, command, arg)
+        if command in ADMIN_BIZ_COMMANDS and conn_id:
+            try:
+                conn = self.connection(conn_id)
+            except TelegramError:
+                return
+            if not conn or not conn.get("is_enabled"):
+                return
+            owner_id = (conn.get("user") or {}).get("id")
+            user_id = (message.get("from") or {}).get("id")
+            if user_id != owner_id:
+                return
+            self.try_delete_command(message, conn, conn_id)
+            return self.handle_admin_biz_command(message, command, arg, conn, owner_id)
+
+        if command in WHERE_COMMANDS and not arg:
+            return self.handle_where(message)
 
         if command in BROWSER_COMMANDS and not arg:
             return self.handle_browser(message)
@@ -1097,9 +1173,15 @@ class Bot:
         ctx = self.context(message)
         if not ctx:
             return
-        scope, conn_id, people = ctx
+        scope, conn_id2, people = ctx
         if self.duplicate(scope, message):
             return
+        if conn_id:
+            try:
+                conn = self.connection(conn_id)
+                self.try_delete_command(message, conn, conn_id)
+            except Exception:
+                log.exception("delete command")
         chat_id, now = message["chat"]["id"], self.clock()
         action = COMMANDS.get(command)
         if action == "help":
@@ -1639,7 +1721,8 @@ class ApiHandler(BaseHTTPRequestHandler):
         rows = self.bot_ref.store.list_biz_chats(owner_id)
         self._send_json({"chats": [
             {"chat_id": r[0], "partner_name": r[1], "partner_username": r[2],
-             "last_seen": r[3], "count": r[4], "last_text": r[5]}
+             "last_seen": r[3], "count": r[4], "last_text": r[5],
+             "last_from_name": r[6], "last_from_username": r[7]}
             for r in rows
         ]})
 
@@ -1795,6 +1878,12 @@ def main():
         ])
         api.call("setChatMenuButton", menu_button={"type": "commands"})
         if OWNER_ID:
+            api.call("setMyCommands", commands=[
+                {"command": "browser", "description": "📱 Переписки"},
+                {"command": "where", "description": "📋 Чаты с ботом"},
+                {"command": "pet", "description": "🐾 Показать питомца"},
+                {"command": "help", "description": "❓ Помощь"},
+            ], scope={"type": "chat", "chat_id": OWNER_ID})
             api.call("setChatMenuButton", chat_id=OWNER_ID, menu_button={"type": "commands"})
     except (TelegramError, OSError) as e:
         log.warning("setMyCommands: %s", e)
