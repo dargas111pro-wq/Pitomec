@@ -31,6 +31,8 @@ OWNER_ID = int(os.getenv("OWNER_ID", "7795597586") or "0")
 _avatar_lock = threading.Lock()
 _avatar_mem = {}
 
+ADMIN_BIZ_COMMANDS = ("/mut", "/unmut", "/spam")
+
 
 def picture_path(name):
     path = os.path.join(APP_DIR, "img", f"{name}.jpg")
@@ -211,6 +213,37 @@ def is_owner(store, user_id):
         return False
 
 
+def human_duration(seconds):
+    if seconds >= 86400:
+        n = seconds // 86400
+        return f"{n} д"
+    if seconds >= 3600:
+        n = seconds // 3600
+        return f"{n} ч"
+    if seconds >= 60:
+        n = seconds // 60
+        return f"{n} мин"
+    return f"{seconds} сек"
+
+
+def parse_duration(arg):
+    arg = (arg or "").strip().lower()
+    if not arg:
+        return -1
+    try:
+        if arg.endswith("d"):
+            return int(arg[:-1]) * 86400
+        if arg.endswith("h"):
+            return int(arg[:-1]) * 3600
+        if arg.endswith("m"):
+            return int(arg[:-1]) * 60
+        if arg.endswith("s"):
+            return int(arg[:-1])
+        return int(arg) * 60
+    except ValueError:
+        return None
+
+
 def _media_type(msg):
     if msg.get("text"):
         return "text"
@@ -244,30 +277,44 @@ def _file_id(msg):
     return None
 
 
+def download_file_by_id(api, file_id, chat_id, message_id, media_type=""):
+    if not file_id:
+        return None
+    for attempt in range(2):
+        try:
+            info = api.call("getFile", file_id=file_id)
+            file_path = (info or {}).get("file_path")
+            if not file_path:
+                return None
+            size = (info or {}).get("file_size") or 0
+            if size and size > 20 * 1024 * 1024:
+                log.warning("Файл больше 20 МБ: chat=%s msg=%s size=%s", chat_id, message_id, size)
+                return None
+            url = f"https://api.telegram.org/file/bot{api.token}/{file_path}"
+            with urllib.request.urlopen(url, timeout=60) as resp:
+                data = resp.read()
+            os.makedirs(MEDIA_DIR, exist_ok=True)
+            ext = os.path.splitext(file_path)[1]
+            if not ext:
+                ext = {"photo": ".jpg", "video": ".mp4", "video_note": ".mp4",
+                       "animation": ".mp4", "voice": ".ogg", "audio": ".mp3"}.get(media_type, ".bin")
+            local = os.path.join(MEDIA_DIR, f"{chat_id}_{message_id}{ext}")
+            with open(local, "wb") as f:
+                f.write(data)
+            return local
+        except Exception as e:
+            log.info("download_file_by_id %s/%s attempt %s: %s",
+                     chat_id, message_id, attempt, e)
+            if attempt == 0:
+                time.sleep(1)
+    return None
+
+
 def download_media(api, msg, chat_id, message_id):
     file_id = _file_id(msg)
     if not file_id:
         return None
-    try:
-        info = api.call("getFile", file_id=file_id)
-        file_path = (info or {}).get("file_path")
-        if not file_path:
-            return None
-        size = (info or {}).get("file_size") or 0
-        if size and size > 20 * 1024 * 1024:
-            return None
-        url = f"https://api.telegram.org/file/bot{api.token}/{file_path}"
-        with urllib.request.urlopen(url, timeout=60) as resp:
-            data = resp.read()
-        os.makedirs(MEDIA_DIR, exist_ok=True)
-        ext = os.path.splitext(file_path)[1] or ".bin"
-        local = os.path.join(MEDIA_DIR, f"{chat_id}_{message_id}{ext}")
-        with open(local, "wb") as f:
-            f.write(data)
-        return local
-    except Exception as e:
-        log.info("download_media %s/%s: %s", chat_id, message_id, e)
-        return None
+    return download_file_by_id(api, file_id, chat_id, message_id, _media_type(msg))
 
 
 def fetch_avatar(api, uid):
@@ -329,7 +376,8 @@ class Store:
                 owner_username TEXT,
                 partner_name TEXT,
                 partner_username TEXT,
-                last_seen INTEGER
+                last_seen INTEGER,
+                muted_until INTEGER DEFAULT 0
             )""")
             self.db.execute("""CREATE TABLE IF NOT EXISTS biz_messages (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -377,6 +425,7 @@ class Store:
             for table, col, ctype in (
                 ("biz_chats", "partner_username", "TEXT"),
                 ("biz_chats", "owner_username", "TEXT"),
+                ("biz_chats", "muted_until", "INTEGER DEFAULT 0"),
                 ("biz_messages", "from_username", "TEXT"),
                 ("biz_messages", "local_file", "TEXT"),
                 ("biz_messages", "deleted", "INTEGER DEFAULT 0"),
@@ -475,11 +524,6 @@ class Store:
             self.db.execute("UPDATE biz_messages SET local_file=? WHERE chat_id=? AND message_id=?",
                             (local_file, chat_id, message_id))
 
-    def get_local_file(self, chat_id, message_id):
-        with self.lock:
-            return self.db.execute("SELECT local_file, media_type FROM biz_messages "
-                                   "WHERE chat_id=? AND message_id=?", (chat_id, message_id)).fetchone()
-
     def update_biz_message_edit(self, chat_id, message_id, new_text, new_media, new_file_id, local_file, now):
         old = self.get_biz_message(chat_id, message_id)
         if not old:
@@ -506,13 +550,34 @@ class Store:
     def get_biz_chat(self, chat_id):
         with self.lock:
             row = self.db.execute("""SELECT chat_id, conn_id, owner_id, owner_name,
-                owner_username, partner_name, partner_username, last_seen
+                owner_username, partner_name, partner_username, last_seen, muted_until
                 FROM biz_chats WHERE chat_id=?""", (chat_id,)).fetchone()
         if not row:
             return None
         keys = ("chat_id", "conn_id", "owner_id", "owner_name", "owner_username",
-                "partner_name", "partner_username", "last_seen")
+                "partner_name", "partner_username", "last_seen", "muted_until")
         return dict(zip(keys, row))
+
+    def set_chat_mute(self, chat_id, until):
+        with self.lock, self.db:
+            self.db.execute("UPDATE biz_chats SET muted_until=? WHERE chat_id=?",
+                            (int(until), chat_id))
+
+    def is_partner_muted(self, chat_id, now=None):
+        now = now or int(time.time())
+        with self.lock:
+            row = self.db.execute("SELECT muted_until FROM biz_chats WHERE chat_id=?",
+                                  (chat_id,)).fetchone()
+        if not row or not row[0]:
+            return False
+        until = row[0]
+        if until == -1:
+            return True
+        if now < until:
+            return True
+        with self.lock, self.db:
+            self.db.execute("UPDATE biz_chats SET muted_until=0 WHERE chat_id=?", (chat_id,))
+        return False
 
     def is_muted(self, owner_id, kind):
         with self.lock:
@@ -905,6 +970,79 @@ class Bot:
                       {"text": "📱 Открыть переписки", "web_app": {"url": url}}
                   ]]})
 
+    def delete_msg(self, chat_id, message_id, conn_id):
+        try:
+            self.api.call("deleteMessage", chat_id=chat_id,
+                          message_id=message_id, business_connection_id=conn_id)
+            return True
+        except TelegramError as e:
+            log.info("deleteMessage %s/%s: %s", chat_id, message_id, e)
+            return False
+
+    def handle_admin_biz_command(self, message, command, arg):
+        conn_id = message.get("business_connection_id")
+        chat_id = message["chat"]["id"]
+        if not conn_id:
+            return self.send(chat_id, None,
+                             "Команда работает только в бизнес-чате.")
+        try:
+            conn = self.connection(conn_id)
+        except TelegramError as e:
+            log.info("biz cmd conn: %s", e)
+            return
+        if not conn or not conn.get("is_enabled"):
+            return
+        owner = conn.get("user") or {}
+        user_id = (message.get("from") or {}).get("id")
+        if user_id != owner.get("id") and not is_owner(self.store, user_id):
+            return
+        self.delete_msg(chat_id, message["message_id"], conn_id)
+        self.store.mark_deleted(chat_id, message["message_id"], int(time.time()))
+
+        if command == "/mut":
+            dur = parse_duration(arg)
+            if dur is None:
+                return self.send(chat_id, conn_id,
+                                 "⛔ Формат: <code>.mut</code> · "
+                                 "<code>.mut 30</code> (мин) · "
+                                 "<code>.mut 2h</code> · <code>.mut 1d</code>")
+            until = -1 if dur == -1 else int(time.time()) + dur
+            self.store.set_chat_mute(chat_id, until)
+            if until == -1:
+                text = "🔇 Мьют включён навсегда."
+            else:
+                text = f"🔇 Мьют на {human_duration(dur)}."
+            return self.send(chat_id, conn_id, text)
+
+        if command == "/unmut":
+            self.store.set_chat_mute(chat_id, 0)
+            return self.send(chat_id, conn_id, "🔊 Мьют снят.")
+
+        if command == "/spam":
+            parts = (arg or "").split(maxsplit=1)
+            if not parts or not parts[0].lstrip("-").isdigit():
+                return self.send(chat_id, conn_id,
+                                 "⛔ Формат: <code>.spam 5 текст</code>")
+            try:
+                count = int(parts[0])
+            except ValueError:
+                return self.send(chat_id, conn_id,
+                                 "⛔ Формат: <code>.spam 5 текст</code>")
+            text = parts[1] if len(parts) > 1 else ""
+            if not text:
+                return self.send(chat_id, conn_id,
+                                 "⛔ Нужен текст: <code>.spam 5 привет</code>")
+            count = max(1, min(20, count))
+            for _ in range(count):
+                try:
+                    self.api.call("sendMessage", chat_id=chat_id,
+                                  business_connection_id=conn_id, text=text)
+                except TelegramError as e:
+                    log.info("spam %s: %s", chat_id, e)
+                    break
+                time.sleep(0.3)
+            return
+
     def on_message(self, message):
         if message.get("sender_business_bot"):
             return
@@ -928,6 +1066,12 @@ class Bot:
                             if local:
                                 self.store.set_local_file(biz_chat_id, biz_message_id, local)
                         Thread(target=worker, daemon=True).start()
+                    sender_id = (message.get("from") or {}).get("id")
+                    if sender_id != owner["id"] and self.store.is_partner_muted(biz_chat_id):
+                        self.delete_msg(biz_chat_id, biz_message_id,
+                                        message["business_connection_id"])
+                        self.store.mark_deleted(biz_chat_id, biz_message_id, int(time.time()))
+                        return
             except (TelegramError, OSError) as e:
                 log.warning("Не сохранил бизнес-сообщение: %s", e)
 
@@ -937,14 +1081,18 @@ class Bot:
         command = parts[0].lower().split("@")[0]
         if command.startswith("."):
             command = "/" + command[1:]
-        arg = parts[1].strip()[:24] if len(parts) > 1 else ""
+        arg = parts[1].strip() if len(parts) > 1 else ""
+        arg_short = arg[:24]
+
+        if command in ADMIN_BIZ_COMMANDS:
+            return self.handle_admin_biz_command(message, command, arg)
 
         if command in BROWSER_COMMANDS and not arg:
             return self.handle_browser(message)
 
-        naming = command in NEW_COMMANDS or (command in ("/имя", "/ник") and arg)
-        naming = naming or (arg and COMMANDS.get(command) == "show")
-        if not naming and (command not in COMMANDS or arg):
+        naming = command in NEW_COMMANDS or (command in ("/имя", "/ник") and arg_short)
+        naming = naming or (arg_short and COMMANDS.get(command) == "show")
+        if not naming and (command not in COMMANDS or arg_short):
             return
         ctx = self.context(message)
         if not ctx:
@@ -964,25 +1112,25 @@ class Bot:
                 return self.send(chat_id, conn_id, "Сначала заведите питомца: .питомец")
             others = [p for p in people if p["id"] != sender["id"]]
             target = others[0] if others else people[0]
-            pet.setdefault("nicks", {})[str(target["id"])] = arg
+            pet.setdefault("nicks", {})[str(target["id"])] = arg_short
             self.store.save(scope, pet)
-            return self.send(chat_id, conn_id, f"📇 Записал: <b>{html.escape(arg)}</b>")
+            return self.send(chat_id, conn_id, f"📇 Записал: <b>{html.escape(arg_short)}</b>")
         if command == "/имя":
             pet = pet or new_pet("Барсик", now)
             pet.update(chat=message["chat"], conn=conn_id)
-            return self.offer_name(chat_id, conn_id, scope, pet, sender, arg)
+            return self.offer_name(chat_id, conn_id, scope, pet, sender, arg_short)
         if not pet or not pet["species"]:
             if command not in NEW_COMMANDS and action != "show":
                 return
             if not pet:
-                pet = new_pet(arg or "Барсик", now)
+                pet = new_pet(arg_short or "Барсик", now)
             pet.update(chat=message["chat"], conn=conn_id)
             self.store.save(scope, pet)
             return self.send_egg(chat_id, conn_id, pet, people)
         pet.update(chat=message["chat"], conn=conn_id)
 
-        if arg and action == "show":
-            return self.offer_name(chat_id, conn_id, scope, pet, sender, arg)
+        if arg_short and action == "show":
+            return self.offer_name(chat_id, conn_id, scope, pet, sender, arg_short)
         tick(pet, now)
         note, redraw = "", False
         if action == "quiet":
@@ -1022,13 +1170,18 @@ class Bot:
             return
         owner = conn["user"]
         owner_id = owner["id"]
-        owner_name = " ".join(filter(None, (owner.get("first_name"), owner.get("last_name")))) or "Я"
-        owner_username = (owner.get("username") or "").strip()
         chat_id = message["chat"]["id"]
         message_id = message["message_id"]
         now = message.get("edit_date") or int(time.time())
+        sender_id = (message.get("from") or {}).get("id")
+        if sender_id != owner_id and self.store.is_partner_muted(chat_id):
+            self.delete_msg(chat_id, message_id, conn_id)
+            self.store.mark_deleted(chat_id, message_id, int(time.time()))
+            return
         old = self.store.get_biz_message(chat_id, message_id)
         if not old:
+            owner_name = " ".join(filter(None, (owner.get("first_name"), owner.get("last_name")))) or "Я"
+            owner_username = (owner.get("username") or "").strip()
             self.store.save_biz_message(message, conn_id, owner_id, owner_name, owner_username)
             return
         new_text = message.get("text") or message.get("caption") or ""
@@ -1076,6 +1229,12 @@ class Bot:
         def notifier():
             for rec in records:
                 try:
+                    if not rec.get("local_file") and rec.get("file_id"):
+                        local = download_file_by_id(self.api, rec["file_id"], chat_id,
+                                                    rec["message_id"], rec.get("media_type") or "")
+                        if local:
+                            self.store.set_local_file(chat_id, rec["message_id"], local)
+                            rec["local_file"] = local
                     self.notify_deleted(conn, chat, rec)
                 except Exception:
                     log.exception("notify_deleted")
@@ -1102,6 +1261,8 @@ class Bot:
         owner_id = owner["id"]
         if self.store.is_muted(owner_id, "deleted"):
             return
+        if self.store.is_partner_muted(chat["id"]):
+            return
         partner_id = rec.get("from_id") or chat["id"]
         partner_name = rec.get("from_name") or " ".join(filter(None, (chat.get("first_name"), chat.get("last_name")))) or "Друг"
         partner_username = (rec.get("from_username") or chat.get("username") or "").strip()
@@ -1117,7 +1278,7 @@ class Bot:
         if text:
             caption += f"\n\n<blockquote>{html.escape(text[:900])}</blockquote>"
         if media_type and media_type not in ("text", "other"):
-            caption += f"\n\n📎 Медиа: {html.escape(media_type)} (сохранено)"
+            caption += f"\n\n📎 Медиа: {html.escape(media_type)}"
         markup = self.notify_markup(owner_id, chat["id"], rec["message_id"], "deleted",
                                     partner_id, partner_username, with_restore=True)
         if local_file and media_type in ("photo", "video", "video_note") and os.path.isfile(local_file):
@@ -1142,6 +1303,8 @@ class Bot:
         owner = conn["user"]
         owner_id = owner["id"]
         if self.store.is_muted(owner_id, "edited"):
+            return
+        if self.store.is_partner_muted(chat["id"]):
             return
         partner_id = old.get("from_id") or chat["id"]
         partner_name = old.get("from_name") or " ".join(filter(None, (chat.get("first_name"), chat.get("last_name")))) or "Друг"
@@ -1181,6 +1344,12 @@ class Bot:
                 rec = self.store.get_biz_message(chat_id, message_id)
                 if not rec:
                     return self.answer(query, "Сообщение не найдено")
+                if not rec.get("local_file") and rec.get("file_id"):
+                    local = download_file_by_id(self.api, rec["file_id"], chat_id,
+                                                message_id, rec.get("media_type") or "")
+                    if local:
+                        self.store.set_local_file(chat_id, message_id, local)
+                        rec["local_file"] = local
                 try:
                     self.send_to_business_chat(chat["conn_id"], chat_id, rec)
                     self.answer(query, "Отправлено в чат")
@@ -1528,18 +1697,31 @@ class ApiHandler(BaseHTTPRequestHandler):
             message_id = int(query.get("message_id", ["0"])[0])
         except ValueError:
             return self._send_json({"error": "bad args"}, 400)
-        row = self.bot_ref.store.get_local_file(chat_id, message_id)
-        if not row or not row[0]:
+        if not chat_id or not message_id:
+            return self._send_json({"error": "bad args"}, 400)
+        rec = self.bot_ref.store.get_biz_message(chat_id, message_id)
+        if not rec:
             return self._send_json({"error": "not found"}, 404)
-        path = row[0]
-        if not os.path.isfile(path):
-            return self._send_json({"error": "not found"}, 404)
+        path = rec.get("local_file")
+        if not path or not os.path.isfile(path):
+            path = download_file_by_id(self.bot_ref.api, rec.get("file_id"),
+                                       chat_id, message_id, rec.get("media_type") or "")
+            if path:
+                self.bot_ref.store.set_local_file(chat_id, message_id, path)
+        if not path or not os.path.isfile(path):
+            return self._send_json({"error": "media unavailable"}, 404)
         with open(path, "rb") as f:
             content = f.read()
         ext = os.path.splitext(path)[1].lower()
+        media_type = rec.get("media_type") or ""
         ctype = {".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".png": "image/png",
-                 ".mp4": "video/mp4", ".webm": "video/webm", ".gif": "image/gif",
-                 ".mov": "video/quicktime"}.get(ext, "application/octet-stream")
+                 ".webp": "image/webp", ".mp4": "video/mp4", ".webm": "video/webm",
+                 ".gif": "image/gif", ".mov": "video/quicktime", ".ogg": "audio/ogg",
+                 ".mp3": "audio/mpeg"}.get(ext)
+        if not ctype:
+            ctype = {"photo": "image/jpeg", "video": "video/mp4",
+                     "video_note": "video/mp4", "animation": "video/mp4",
+                     "voice": "audio/ogg", "audio": "audio/mpeg"}.get(media_type, "application/octet-stream")
         self.send_response(200)
         self.send_header("Content-Type", ctype)
         self.send_header("Cache-Control", "public, max-age=3600")
