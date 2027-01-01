@@ -1000,6 +1000,8 @@ class Bot:
 
     def handle_where(self, message):
         chat = message["chat"]
+        if chat["type"] != "private" or message.get("business_connection_id"):
+            return
         uid = (message.get("from") or {}).get("id")
         if not is_owner(self.store, uid):
             return self.send(chat["id"], None, "⛔ Только для владельца.")
@@ -1052,6 +1054,7 @@ class Bot:
             self.api.call("deleteBusinessMessages",
                           business_connection_id=conn_id,
                           message_ids=[message_id])
+            log.info("deleteBusinessMessages %s/%s ok", chat_id, message_id)
             return True
         except TelegramError as e:
             log.info("deleteBusinessMessages %s/%s: %s", chat_id, message_id, e)
@@ -1117,6 +1120,7 @@ class Bot:
         if message.get("sender_business_bot"):
             return
         conn_id = message.get("business_connection_id")
+        conn = None
         if conn_id:
             try:
                 conn = self.connection(conn_id)
@@ -1152,18 +1156,23 @@ class Bot:
         arg = parts[1].strip() if len(parts) > 1 else ""
         arg_short = arg[:24]
 
+        if conn_id and conn and conn.get("is_enabled"):
+            owner_id = (conn.get("user") or {}).get("id")
+            sender_id = (message.get("from") or {}).get("id")
+            is_admin_cmd = command in ADMIN_BIZ_COMMANDS and sender_id == owner_id
+            is_known = (command in COMMANDS or command in NEW_COMMANDS or
+                        command in BROWSER_COMMANDS or command in WHERE_COMMANDS or
+                        command in ("/имя", "/ник") or is_admin_cmd)
+            if is_known:
+                self.try_delete_command(message, conn, conn_id)
+
         if command in ADMIN_BIZ_COMMANDS and conn_id:
-            try:
-                conn = self.connection(conn_id)
-            except TelegramError:
-                return
             if not conn or not conn.get("is_enabled"):
                 return
             owner_id = (conn.get("user") or {}).get("id")
             user_id = (message.get("from") or {}).get("id")
             if user_id != owner_id:
                 return
-            self.try_delete_command(message, conn, conn_id)
             return self.handle_admin_biz_command(message, command, arg, conn, owner_id)
 
         if command in WHERE_COMMANDS and not arg:
@@ -1182,12 +1191,6 @@ class Bot:
         scope, conn_id2, people = ctx
         if self.duplicate(scope, message):
             return
-        if conn_id:
-            try:
-                conn = self.connection(conn_id)
-                self.try_delete_command(message, conn, conn_id)
-            except Exception:
-                log.exception("delete command")
         chat_id, now = message["chat"]["id"], self.clock()
         action = COMMANDS.get(command)
         if action == "help":
@@ -1632,16 +1635,23 @@ def verify_init_data(init_data: str, bot_token: str):
     """Проверка initData Mini App по HMAC-SHA256. Возвращает dict user или None."""
     try:
         params = dict(urllib.parse.parse_qsl(init_data, keep_blank_values=True))
-        hash_val = params.pop("hash", None)
-        params.pop("signature", None)
-        if not hash_val:
+        hash_val = (params.pop("hash", None) or "").lower()
+        if len(hash_val) != 64:
             return None
-        data_check = "\n".join(f"{k}={v}" for k, v in sorted(params.items()))
         secret = hmac.new(b"WebAppData", bot_token.encode(), hashlib.sha256).digest()
-        expected = hmac.new(secret, data_check.encode(), hashlib.sha256).hexdigest()
-        if not hmac.compare_digest(expected, hash_val):
-            return None
-        return json.loads(params.get("user", "{}"))
+
+        def check(p):
+            s = "\n".join(f"{k}={v}" for k, v in sorted(p.items()))
+            exp = hmac.new(secret, s.encode(), hashlib.sha256).hexdigest()
+            return hmac.compare_digest(exp, hash_val)
+
+        if check(params):
+            return json.loads(params.get("user", "{}"))
+        params2 = dict(params)
+        params2.pop("signature", None)
+        if check(params2):
+            return json.loads(params.get("user", "{}"))
+        return None
     except Exception:
         return None
 
@@ -1694,10 +1704,12 @@ class ApiHandler(BaseHTTPRequestHandler):
         if not init_data and query:
             init_data = (query.get("init_data") or [""])[0]
         if not init_data:
+            log.warning("auth: initData empty")
             self._send_json({"error": "unauthorized"}, 401)
             return None
         user = verify_init_data(init_data, self.bot_ref.api.token)
         if not user:
+            log.warning("auth: invalid initData len=%s head=%s", len(init_data), init_data[:120])
             self._send_json({"error": "invalid initData"}, 401)
             return None
         if not is_owner(self.bot_ref.store, user.get("id")):
@@ -1862,6 +1874,7 @@ def main():
     token = os.getenv("BOT_TOKEN") or os.getenv("TELEGRAM_BOT_TOKEN")
     if not token:
         raise SystemExit("Задайте переменную окружения BOT_TOKEN (токен из @BotFather)")
+    token = token.strip()
 
     api = Telegram(token)
     store = Store(DB_PATH)
