@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Бот-питомец для Telegram Business + закрытый Mini App для просмотра переписок."""
+import datetime
 import hashlib
 import hmac
 import html
@@ -33,6 +34,7 @@ _avatar_mem = {}
 
 ADMIN_BIZ_COMMANDS = ("/mut", "/unmut", "/spam")
 WHERE_COMMANDS = ("/where", "/чаты", "/chats")
+SORA_COMMANDS = ("/сора", "/sora", "/sora_analysis")
 
 
 def picture_path(name):
@@ -64,11 +66,40 @@ COMMANDS = {
     "/тихо": "quiet", "/quiet": "quiet",
     "/отпустить": "release", "/release": "release",
     "/помощь": "help", "/help": "help",
+    "/серия": "streak", "/streak": "streak",
+    "/предсказание": "predict", "/predict": "predict",
 }
 NEW_COMMANDS = ("/завести", "/new")
 BROWSER_COMMANDS = ("/browser", "/переписки", "/messages")
 
+STREAK_WINDOW_DAYS = 9
+STREAK_WARN_HOUR = 22
+PREDICT_COOLDOWN = 20 * 3600
+PREDICTIONS = [
+    "Сегодня получится то, что давно откладывали — просто возьмитесь вдвоём.",
+    "Нежданный звонок или сообщение принесёт хорошую новость.",
+    "Вечер лучше провести без телефонов — будет что вспомнить.",
+    "Маленькая ссора сегодня ничего не значит, а вот разговор после неё — многое.",
+    "Кто-то из вас сегодня удивит другого. Будьте начеку.",
+    "Хороший день для того, чтобы сказать вслух то, что давно думали.",
+    "Сладкое сегодня можно: звёзды не против.",
+    "День принесёт повод для смеха, даже если начнётся не очень.",
+    "Прогулка вдвоём сегодня пойдёт на пользу больше, чем кажется.",
+    "Кто-то забудет ответить вовремя — не придавайте значения.",
+    "Сегодня стоит довериться случаю, а не плану.",
+    "Маленький подарок без повода сделает день лучше обоим.",
+    "День хорош для того, чтобы помириться, если есть с чем.",
+    "Будет минута тишины вдвоём — и это именно то, что нужно.",
+    "Сегодня один из вас прав чуть больше, чем обычно. Определять — не боту.",
+    "Хороший вечер для старого фильма и чего-нибудь вкусного.",
+    "То, что казалось проблемой утром, к вечеру решится само.",
+    "Сегодня стоит спросить прямо, а не гадать.",
+]
+
 HELP = ("🐾 <b>Команды</b>\n"
+        ".серия — счётчик дней, когда пишете оба\n"
+        ".предсказание — предсказание на сегодня\n"
+        ".сора — разбор последней переписки: кто виноват\n"
         ".питомец — позвать (если его нет, появится яйцо)\n"
         ".питомец Имя — яйцо с этим именем\n"
         ".имя Имя — предложить новое имя\n"
@@ -240,6 +271,66 @@ def parse_duration(arg):
         return int(arg) * 60
     except ValueError:
         return None
+
+
+def ru_plural(n, one, few, many):
+    n = abs(int(n))
+    if 11 <= n % 100 <= 14:
+        return many
+    tail = n % 10
+    if tail == 1:
+        return one
+    if 2 <= tail <= 4:
+        return few
+    return many
+
+
+def streak_key(scope):
+    return "streak:" + scope
+
+
+def predict_key(scope):
+    return "predict:" + scope
+
+
+def new_streak():
+    return {"days": {}, "streak": 0}
+
+
+def day_label(day_index):
+    dt = datetime.datetime.utcfromtimestamp(day_index * 86400 - TZ_HOURS * 3600)
+    return ["Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс"][dt.weekday()]
+
+
+def touch_streak(streak, day, sender_id, owner_id, partner_id):
+    days = streak.setdefault("days", {})
+    ids = days.setdefault(str(day), [])
+    if sender_id not in ids:
+        ids.append(sender_id)
+    for key in [k for k in days if int(k) < day - STREAK_WINDOW_DAYS]:
+        del days[key]
+    both_today = owner_id in ids and partner_id in ids
+    count, d = 0, day if both_today else day - 1
+    while owner_id in days.get(str(d), ()) and partner_id in days.get(str(d), ()):
+        count += 1
+        d -= 1
+    streak["streak"] = count
+    return both_today
+
+
+def streak_card(streak, day, owner, partner):
+    days = streak.get("days", {})
+    week = range(day - 6, day + 1)
+    header = " ".join(day_label(d) for d in week)
+    row = " ".join("🔥" if owner["id"] in days.get(str(d), ()) and
+                   partner["id"] in days.get(str(d), ()) else "▫️" for d in week)
+    today_ids = days.get(str(day), [])
+    waiting = [p["first_name"] for p in (owner, partner) if p["id"] not in today_ids]
+    status = ("Сегодня уже отметились оба! 🎉" if not waiting else
+              f"Ждём сегодня: {html.escape(', '.join(waiting))}")
+    n = streak.get("streak", 0)
+    word = ru_plural(n, "день", "дня", "дней")
+    return f"🔥 <b>Серия · {n} {word}</b>\n{header}\n{row}\n{status}"
 
 
 def _media_type(msg):
@@ -678,6 +769,16 @@ class Store:
                 LIMIT ? OFFSET ?
             """, (chat_id, limit, offset)).fetchall()
 
+    def list_recent_text_messages(self, chat_id, limit=200):
+        with self.lock:
+            return self.db.execute("""
+                SELECT from_id, from_name, text, date
+                FROM biz_messages
+                WHERE chat_id=? AND text IS NOT NULL AND text != ''
+                ORDER BY date DESC, message_id DESC
+                LIMIT ?
+            """, (chat_id, limit)).fetchall()
+
     def owner_ids(self):
         with self.lock:
             return [r[0] for r in self.db.execute(
@@ -838,6 +939,79 @@ def egg_text(pet, people):
             f"{marks(pet, warm, people)}")
 
 
+# ---------- разбор соры ----------
+SORA_ACCUSE_WORDS = ("ты виноват", "ты виновата", "сам виноват", "сама виновата",
+                     "из-за тебя", "ты начал", "ты начала", "ты первый", "ты первая")
+SORA_SORRY_WORDS = ("прости", "извини", "сорри", "извиняюсь", "прошу прощения",
+                    "я был неправ", "я была неправа", "я не прав", "я не права")
+SORA_CALM_WORDS = ("давай спокойно", "не кричи", "успокойся", "давай поговорим",
+                   "я тебя слышу", "я понимаю", "давай решим")
+SORA_STUBBORN = ("не буду", "не хочу", "отстань", "надоело", "устал", "устала",
+                 "всё равно", "какая разница", "сам знаешь")
+SORA_TOPICS = ("деньги", "бабки", "зарплата", "работа", "быт", "посуда", "уборка",
+               "поздно", "опять", "вечно", "всегда")
+
+
+def analyze_sora(rows, owner_id, partner_id, owner_name, partner_name):
+    """rows: [(from_id, from_name, text, date)] в обратном хронологическом порядке."""
+    stats = {
+        owner_id: {"msgs": 0, "chars": 0, "questions": 0, "caps": 0,
+                   "accuse": 0, "sorry": 0, "calm": 0, "stubborn": 0, "topics": 0},
+        partner_id: {"msgs": 0, "chars": 0, "questions": 0, "caps": 0,
+                     "accuse": 0, "sorry": 0, "calm": 0, "stubborn": 0, "topics": 0},
+    }
+    for from_id, _from_name, text, _date in rows:
+        if from_id not in stats:
+            continue
+        t = (text or "").strip()
+        if not t:
+            continue
+        s = stats[from_id]
+        s["msgs"] += 1
+        s["chars"] += len(t)
+        low = t.lower()
+        if "?" in t or "？" in t:
+            s["questions"] += 1
+        letters = [c for c in t if c.isalpha()]
+        if letters and sum(1 for c in letters if c.isupper()) / len(letters) > 0.4:
+            s["caps"] += 1
+        if any(w in low for w in SORA_ACCUSE_WORDS):
+            s["accuse"] += 1
+        if any(w in low for w in SORA_SORRY_WORDS):
+            s["sorry"] += 1
+        if any(w in low for w in SORA_CALM_WORDS):
+            s["calm"] += 1
+        if any(w in low for w in SORA_STUBBORN):
+            s["stubborn"] += 1
+        if any(w in low for w in SORA_TOPICS):
+            s["topics"] += 1
+
+    def guilt_score(s):
+        # чем больше обвинений, крика, упрямства и чем меньше извинений/спокойствия — тем «виноватее»
+        return (s["accuse"] * 3 + s["caps"] * 2 + s["stubborn"] * 2 +
+                s["questions"] * 0.5 + s["topics"] * 0.5 +
+                s["chars"] / 400.0 - s["sorry"] * 2.5 - s["calm"] * 1.5)
+
+    o = stats[owner_id]
+    p = stats[partner_id]
+    o_score = guilt_score(o)
+    p_score = guilt_score(p)
+    total = o["msgs"] + p["msgs"]
+    if total < 4:
+        return None
+    diff = o_score - p_score
+    if abs(diff) < 1.0:
+        verdict = "🤝 Счёт равный — виноваты оба примерно одинаково, или никто."
+        culprit = None
+    elif diff > 0:
+        verdict = f"⚖️ По разбору больше достаётся <b>{html.escape(owner_name)}</b>."
+        culprit = owner_id
+    else:
+        verdict = f"⚖️ По разбору больше достаётся <b>{html.escape(partner_name)}</b>."
+        culprit = partner_id
+    return stats, verdict, culprit, o_score, p_score
+
+
 class Bot:
     def __init__(self, api, store, clock=time.time, draw=draw_pet):
         self.api = api
@@ -859,6 +1033,51 @@ class Bot:
         with _avatar_lock:
             _avatar_mem[uid] = (data, now)
         return data
+
+    def track_streak(self, scope, people, message, now):
+        sender = message.get("from")
+        owner, partner = people[0], people[1]
+        if not sender or sender["id"] not in (owner["id"], partner["id"]):
+            return
+        key = streak_key(scope)
+        streak = self.store.get(key) or new_streak()
+        touch_streak(streak, day_of(now), sender["id"], owner["id"], partner["id"])
+        streak["chat"], streak["conn"] = message["chat"], message["business_connection_id"]
+        self.store.save(key, streak)
+
+    def warn_streaks(self, now):
+        if int((now / 3600 + TZ_HOURS) % 24) != STREAK_WARN_HOUR:
+            return
+        day = day_of(now)
+        for scope, streak in self.store.all():
+            if not scope.startswith("streak:") or "chat" not in streak:
+                continue
+            if streak.get("warned_day") == day:
+                continue
+            today_ids = streak.get("days", {}).get(str(day), [])
+            try:
+                ctx = self.context({"chat": streak["chat"], "reminder": True,
+                                    "business_connection_id": streak["conn"]})
+            except (TelegramError, OSError) as e:
+                log.info("Предупреждение о серии не ушло: %s", e)
+                continue
+            if not ctx:
+                continue
+            _, conn_id, people = ctx
+            if all(p["id"] in today_ids for p in people):
+                continue
+            if streak.get("streak", 0) <= 0 and not today_ids:
+                continue
+            streak["warned_day"] = day
+            self.store.save(scope, streak)
+            waiting = ", ".join(html.escape(p["first_name"]) for p in people
+                                if p["id"] not in today_ids)
+            try:
+                self.send(streak["chat"]["id"], conn_id,
+                          f"🕯 До полуночи меньше часа. Чтобы серия не прервалась, "
+                          f"должны написать оба.\nЕщё не писал(и): {waiting}")
+            except (TelegramError, OSError) as e:
+                log.info("Предупреждение о серии не ушло: %s", e)
 
     def duplicate(self, scope, message):
         if not message.get("business_connection_id"):
@@ -1049,6 +1268,43 @@ class Bot:
             shown += 1
         self.send(chat["id"], None, "\n".join(lines))
 
+    def handle_sora(self, chat_id, conn_id, people):
+        if not conn_id:
+            return self.send(chat_id, conn_id,
+                             "Разбор соры доступен только в бизнес-чате, где вас двое.")
+        if len(people) < 2:
+            return self.send(chat_id, conn_id, "Нужны два участника.")
+        rows = self.store.list_recent_text_messages(chat_id, limit=200)
+        if len(rows) < 4:
+            return self.send(chat_id, conn_id,
+                             "Пока слишком мало сообщений для разбора — напишите ещё.")
+        owner_id = people[0]["id"]
+        partner_id = people[1]["id"]
+        owner_name = self.store.alias(partner_id, owner_id) or people[0]["first_name"]
+        partner_name = self.store.alias(owner_id, partner_id) or people[1]["first_name"]
+        result = analyze_sora(rows, owner_id, partner_id, owner_name, partner_name)
+        if not result:
+            return self.send(chat_id, conn_id, "Слишком мало осмысленных сообщений.")
+        stats, verdict, culprit, o_score, p_score = result
+        o = stats[owner_id]
+        p = stats[partner_id]
+
+        def line(name, s):
+            return (f"<b>{html.escape(name)}</b>\n"
+                    f"  сообщений: {s['msgs']} · символов: {s['chars']}\n"
+                    f"  обвинений: {s['accuse']} · извинений: {s['sorry']}\n"
+                    f"  «спокойных» фраз: {s['calm']} · упрямства: {s['stubborn']}\n"
+                    f"  крика (капс): {s['caps']} · вопросов: {s['questions']}")
+
+        text = ("🧑‍⚖️ <b>Разбор соры</b>\n"
+                f"<i>Сообщений разобрано: {o['msgs'] + p['msgs']}</i>\n\n"
+                f"{line(owner_name, o)}\n\n{line(partner_name, p)}\n\n"
+                f"{verdict}\n"
+                f"<i>Счёт «вины»: {html.escape(owner_name)} {o_score:.1f} · "
+                f"{html.escape(partner_name)} {p_score:.1f}</i>\n"
+                f"<i>Это игра и шутка, а не психологический вердикт 😉</i>")
+        self.send(chat_id, conn_id, text)
+
     def delete_msg(self, chat_id, message_id, conn_id):
         try:
             self.api.call("deleteBusinessMessages",
@@ -1147,6 +1403,11 @@ class Bot:
             except (TelegramError, OSError) as e:
                 log.warning("Не сохранил бизнес-сообщение: %s", e)
 
+        # серия — на любом сообщении
+        ctx = self.context(message)
+        if ctx and ctx[1] and not self.duplicate(ctx[0], message):
+            self.track_streak(ctx[0], ctx[2], message, self.clock())
+
         parts = message.get("text", "").strip().split(maxsplit=1)
         if not parts:
             return
@@ -1156,13 +1417,15 @@ class Bot:
         arg = parts[1].strip() if len(parts) > 1 else ""
         arg_short = arg[:24]
 
+        # раннее удаление известной команды в бизнес-чате
         if conn_id and conn and conn.get("is_enabled"):
             owner_id = (conn.get("user") or {}).get("id")
             sender_id = (message.get("from") or {}).get("id")
             is_admin_cmd = command in ADMIN_BIZ_COMMANDS and sender_id == owner_id
             is_known = (command in COMMANDS or command in NEW_COMMANDS or
                         command in BROWSER_COMMANDS or command in WHERE_COMMANDS or
-                        command in ("/имя", "/ник") or is_admin_cmd)
+                        command in SORA_COMMANDS or command in ("/имя", "/ник") or
+                        is_admin_cmd)
             if is_known:
                 self.try_delete_command(message, conn, conn_id)
 
@@ -1185,7 +1448,6 @@ class Bot:
         naming = naming or (arg_short and COMMANDS.get(command) == "show")
         if not naming and (command not in COMMANDS or arg_short):
             return
-        ctx = self.context(message)
         if not ctx:
             return
         scope, conn_id2, people = ctx
@@ -1195,6 +1457,17 @@ class Bot:
         action = COMMANDS.get(command)
         if action == "help":
             return self.send(chat_id, conn_id, HELP)
+        if action in ("streak", "predict") and not conn_id:
+            return self.send(chat_id, conn_id,
+                             "Это только для чата через Telegram Business, где вас двое.")
+        if action == "streak":
+            streak = self.store.get(streak_key(scope)) or new_streak()
+            return self.send(chat_id, conn_id,
+                             streak_card(streak, day_of(now), people[0], people[1]))
+        if action == "predict":
+            return self.do_predict(chat_id, conn_id, scope, now)
+        if command in SORA_COMMANDS:
+            return self.handle_sora(chat_id, conn_id, people)
         pet = self.store.get(scope)
 
         sender = message.get("from", people[0])
@@ -1529,11 +1802,26 @@ class Bot:
         self.answer(query)
         self.edit(message, conn_id, text)
 
+    def do_predict(self, chat_id, conn_id, scope, now):
+        key = predict_key(scope)
+        state = self.store.get(key) or {}
+        left = PREDICT_COOLDOWN - (now - state.get("last", 0))
+        if left > 0:
+            return self.send(chat_id, conn_id,
+                             f"🔮 Шар ещё не наполнился силой. Ещё {int(left // 3600) + 1} ч.")
+        state["last"] = now
+        self.store.save(key, state)
+        self.send(chat_id, conn_id, "🔮 <b>Предсказание на сегодня</b>\n"
+                 f"<i>{html.escape(random.choice(PREDICTIONS))}</i>")
+
     def remind(self):
         now = self.clock()
+        self.warn_streaks(now)
         if int((now / 3600 + TZ_HOURS) % 24) not in NAG_HOURS:
             return
         for scope, pet in self.store.all():
+            if scope.startswith(("streak:", "predict:")):
+                continue
             if not pet["species"] or pet.get("quiet") or "chat" not in pet:
                 continue
             if now - pet.get("nag", 0) < NAG_EVERY:
@@ -1632,7 +1920,6 @@ class Bot:
 
 # ==================== HTTP API + статика Mini App ====================
 def verify_init_data(init_data: str, bot_token: str):
-    """Проверка initData Mini App по HMAC-SHA256. Возвращает dict user или None."""
     try:
         params = dict(urllib.parse.parse_qsl(init_data, keep_blank_values=True))
         hash_val = (params.pop("hash", None) or "").lower()
