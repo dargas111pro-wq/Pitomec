@@ -75,6 +75,7 @@ BROWSER_COMMANDS = ("/browser", "/переписки", "/messages")
 STREAK_WINDOW_DAYS = 9
 STREAK_WARN_HOUR = 22
 PREDICT_COOLDOWN = 20 * 3600
+SORA_GAP = 3 * 3600
 PREDICTIONS = [
     "Сегодня получится то, что давно откладывали — просто возьмитесь вдвоём.",
     "Нежданный звонок или сообщение принесёт хорошую новость.",
@@ -98,8 +99,8 @@ PREDICTIONS = [
 
 HELP = ("🐾 <b>Команды</b>\n"
         ".серия — счётчик дней, когда пишете оба\n"
-        ".предсказание — предсказание на сегодня\n"
-        ".сора — разбор последней переписки: кто виноват\n"
+        ".предсказание — предсказание на сегодня (нажать должны оба)\n"
+        ".сора — разбор соры: выбрать последнюю или прошлую\n"
         ".питомец — позвать (если его нет, появится яйцо)\n"
         ".питомец Имя — яйцо с этим именем\n"
         ".имя Имя — предложить новое имя\n"
@@ -320,17 +321,40 @@ def touch_streak(streak, day, sender_id, owner_id, partner_id):
 
 def streak_card(streak, day, owner, partner):
     days = streak.get("days", {})
-    week = range(day - 6, day + 1)
-    header = " ".join(day_label(d) for d in week)
-    row = " ".join("🔥" if owner["id"] in days.get(str(d), ()) and
-                   partner["id"] in days.get(str(d), ()) else "▫️" for d in week)
+    week = list(range(day - 6, day + 1))
+    names = [day_label(d) for d in week]
+
+    def cell(d):
+        o = owner["id"] in days.get(str(d), ())
+        p = partner["id"] in days.get(str(d), ())
+        if o and p:
+            return "🔥"
+        if o or p:
+            return "🟡"
+        return "▫️"
+
+    cells = [cell(d) for d in week]
     today_ids = days.get(str(day), [])
-    waiting = [p["first_name"] for p in (owner, partner) if p["id"] not in today_ids]
-    status = ("Сегодня уже отметились оба! 🎉" if not waiting else
-              f"Ждём сегодня: {html.escape(', '.join(waiting))}")
+    waiting = [html.escape(p["first_name"]) for p in (owner, partner)
+               if p["id"] not in today_ids]
+
+    if not waiting:
+        status = "Сегодня оба на месте — серия в безопасности ✅"
+    elif len(waiting) == 1:
+        status = f"Сегодня ещё не написал(а): {waiting[0]}"
+    else:
+        status = "Сегодня ещё никто не написал 👀"
+
     n = streak.get("streak", 0)
     word = ru_plural(n, "день", "дня", "дней")
-    return f"🔥 <b>Серия · {n} {word}</b>\n{header}\n{row}\n{status}"
+
+    header = "  ".join(f"<code>{html.escape(x)}</code>" for x in names)
+    row = "   ".join(cells)
+    return (f"🔥 <b>Серия — {n} {word}</b>\n"
+            f"<blockquote>{status}</blockquote>\n"
+            f"{header}\n"
+            f"{row}\n"
+            f"<i>🔥 оба писали · 🟡 писал один · ▫️ никто</i>")
 
 
 def _media_type(msg):
@@ -953,7 +977,6 @@ SORA_TOPICS = ("деньги", "бабки", "зарплата", "работа",
 
 
 def analyze_sora(rows, owner_id, partner_id, owner_name, partner_name):
-    """rows: [(from_id, from_name, text, date)] в обратном хронологическом порядке."""
     stats = {
         owner_id: {"msgs": 0, "chars": 0, "questions": 0, "caps": 0,
                    "accuse": 0, "sorry": 0, "calm": 0, "stubborn": 0, "topics": 0},
@@ -987,7 +1010,6 @@ def analyze_sora(rows, owner_id, partner_id, owner_name, partner_name):
             s["topics"] += 1
 
     def guilt_score(s):
-        # чем больше обвинений, крика, упрямства и чем меньше извинений/спокойствия — тем «виноватее»
         return (s["accuse"] * 3 + s["caps"] * 2 + s["stubborn"] * 2 +
                 s["questions"] * 0.5 + s["topics"] * 0.5 +
                 s["chars"] / 400.0 - s["sorry"] * 2.5 - s["calm"] * 1.5)
@@ -1002,14 +1024,29 @@ def analyze_sora(rows, owner_id, partner_id, owner_name, partner_name):
     diff = o_score - p_score
     if abs(diff) < 1.0:
         verdict = "🤝 Счёт равный — виноваты оба примерно одинаково, или никто."
-        culprit = None
     elif diff > 0:
         verdict = f"⚖️ По разбору больше достаётся <b>{html.escape(owner_name)}</b>."
-        culprit = owner_id
     else:
         verdict = f"⚖️ По разбору больше достаётся <b>{html.escape(partner_name)}</b>."
-        culprit = partner_id
-    return stats, verdict, culprit, o_score, p_score
+    return stats, verdict, o_score, p_score
+
+
+def split_sory(rows):
+    ordered = list(reversed(rows))
+    if not ordered:
+        return []
+    groups = []
+    cur = [ordered[0]]
+    for i in range(1, len(ordered)):
+        prev_date = ordered[i - 1][3] or 0
+        cur_date = ordered[i][3] or 0
+        if cur_date - prev_date > SORA_GAP:
+            groups.append(cur)
+            cur = [ordered[i]]
+        else:
+            cur.append(ordered[i])
+    groups.append(cur)
+    return groups
 
 
 class Bot:
@@ -1274,20 +1311,66 @@ class Bot:
                              "Разбор соры доступен только в бизнес-чате, где вас двое.")
         if len(people) < 2:
             return self.send(chat_id, conn_id, "Нужны два участника.")
-        rows = self.store.list_recent_text_messages(chat_id, limit=200)
+        rows = self.store.list_recent_text_messages(chat_id, limit=500)
         if len(rows) < 4:
             return self.send(chat_id, conn_id,
                              "Пока слишком мало сообщений для разбора — напишите ещё.")
+        groups = split_sory(rows)
+        if not groups:
+            return self.send(chat_id, conn_id, "Пока нечего разбирать.")
         owner_id = people[0]["id"]
         partner_id = people[1]["id"]
+
+        def has_both(g):
+            ids = {r[0] for r in g}
+            return owner_id in ids and partner_id in ids
+
+        groups = [g for g in groups if has_both(g)]
+        if not groups:
+            return self.send(chat_id, conn_id,
+                             "Пока не нашёл соры, где писали бы оба.")
+        groups = groups[-5:]
+        buttons = []
+        for idx, g in enumerate(reversed(groups)):
+            first_date = g[0][3] or 0
+            when = time.strftime("%d.%m %H:%M",
+                                 time.localtime(first_date + TZ_HOURS * 3600))
+            label_txt = "🕘 Последняя сора" if idx == 0 else f"🕘 Сора от {when}"
+            buttons.append([button(label_txt, f"sora:{idx}")])
+        text = ("🧑‍⚖️ <b>Разбор соры</b>\n"
+                f"Нашёл {len(groups)} сор. Выбери, какую разобрать:")
+        self.send(chat_id, conn_id, text, {"inline_keyboard": buttons})
+
+    def on_sora_choose(self, query, message, conn_id, scope, people, idx):
+        chat_id = message["chat"]["id"]
+        rows = self.store.list_recent_text_messages(chat_id, limit=500)
+        groups = split_sory(rows)
+        owner_id = people[0]["id"]
+        partner_id = people[1]["id"]
+
+        def has_both(g):
+            ids = {r[0] for r in g}
+            return owner_id in ids and partner_id in ids
+
+        groups = [g for g in groups if has_both(g)][-5:]
+        try:
+            idx = int(idx)
+        except ValueError:
+            return self.answer(query)
+        if idx < 0 or idx >= len(groups):
+            return self.answer(query, "Эта сора уже недоступна.")
+        group = groups[len(groups) - 1 - idx]
         owner_name = self.store.alias(partner_id, owner_id) or people[0]["first_name"]
         partner_name = self.store.alias(owner_id, partner_id) or people[1]["first_name"]
-        result = analyze_sora(rows, owner_id, partner_id, owner_name, partner_name)
+        result = analyze_sora(group, owner_id, partner_id, owner_name, partner_name)
         if not result:
-            return self.send(chat_id, conn_id, "Слишком мало осмысленных сообщений.")
-        stats, verdict, culprit, o_score, p_score = result
+            return self.answer(query, "В этой соре слишком мало осмысленных сообщений.")
+        stats, verdict, o_score, p_score = result
         o = stats[owner_id]
         p = stats[partner_id]
+        when = group[0][3] or 0
+        when_str = time.strftime("%d.%m %H:%M",
+                                 time.localtime(when + TZ_HOURS * 3600))
 
         def line(name, s):
             return (f"<b>{html.escape(name)}</b>\n"
@@ -1297,12 +1380,13 @@ class Bot:
                     f"  крика (капс): {s['caps']} · вопросов: {s['questions']}")
 
         text = ("🧑‍⚖️ <b>Разбор соры</b>\n"
-                f"<i>Сообщений разобрано: {o['msgs'] + p['msgs']}</i>\n\n"
+                f"<i>Начало: {when_str} · сообщений: {o['msgs'] + p['msgs']}</i>\n\n"
                 f"{line(owner_name, o)}\n\n{line(partner_name, p)}\n\n"
                 f"{verdict}\n"
                 f"<i>Счёт «вины»: {html.escape(owner_name)} {o_score:.1f} · "
                 f"{html.escape(partner_name)} {p_score:.1f}</i>\n"
                 f"<i>Это игра и шутка, а не психологический вердикт 😉</i>")
+        self.answer(query, "Разбираю…")
         self.send(chat_id, conn_id, text)
 
     def delete_msg(self, chat_id, message_id, conn_id):
@@ -1403,7 +1487,6 @@ class Bot:
             except (TelegramError, OSError) as e:
                 log.warning("Не сохранил бизнес-сообщение: %s", e)
 
-        # серия — на любом сообщении
         ctx = self.context(message)
         if ctx and ctx[1] and not self.duplicate(ctx[0], message):
             self.track_streak(ctx[0], ctx[2], message, self.clock())
@@ -1417,7 +1500,6 @@ class Bot:
         arg = parts[1].strip() if len(parts) > 1 else ""
         arg_short = arg[:24]
 
-        # раннее удаление известной команды в бизнес-чате
         if conn_id and conn and conn.get("is_enabled"):
             owner_id = (conn.get("user") or {}).get("id")
             sender_id = (message.get("from") or {}).get("id")
@@ -1428,6 +1510,12 @@ class Bot:
                         is_admin_cmd)
             if is_known:
                 self.try_delete_command(message, conn, conn_id)
+
+        if command in SORA_COMMANDS and not arg_short:
+            if not ctx:
+                return
+            _, s_conn_id, s_people = ctx
+            return self.handle_sora(message["chat"]["id"], s_conn_id, s_people)
 
         if command in ADMIN_BIZ_COMMANDS and conn_id:
             if not conn or not conn.get("is_enabled"):
@@ -1466,8 +1554,6 @@ class Bot:
                              streak_card(streak, day_of(now), people[0], people[1]))
         if action == "predict":
             return self.do_predict(chat_id, conn_id, scope, now)
-        if command in SORA_COMMANDS:
-            return self.handle_sora(chat_id, conn_id, people)
         pet = self.store.get(scope)
 
         sender = message.get("from", people[0])
@@ -1807,12 +1893,52 @@ class Bot:
         state = self.store.get(key) or {}
         left = PREDICT_COOLDOWN - (now - state.get("last", 0))
         if left > 0:
+            hours = int(left // 3600) + 1
             return self.send(chat_id, conn_id,
-                             f"🔮 Шар ещё не наполнился силой. Ещё {int(left // 3600) + 1} ч.")
-        state["last"] = now
+                             f"🔮 Шар ещё не наполнился силой. "
+                             f"Попробуйте через {hours} ч.")
+        state = {"stage": "offer", "pressed": [], "last": state.get("last", 0)}
         self.store.save(key, state)
-        self.send(chat_id, conn_id, "🔮 <b>Предсказание на сегодня</b>\n"
-                 f"<i>{html.escape(random.choice(PREDICTIONS))}</i>")
+        text = ("🔮 <b>Предсказание на сегодня</b>\n"
+                "Чтобы шар открылся, на кнопку должны нажать <b>оба</b>.")
+        self.send(chat_id, conn_id, text,
+                  {"inline_keyboard": [[
+                      button("🔮 Вытянуть", f"predict:draw:{int(now)}")
+                  ]]})
+
+
+    def on_predict_draw(self, query, message, conn_id, scope, people, now):
+        key = predict_key(scope)
+        state = self.store.get(key)
+        if not state or state.get("stage") != "offer":
+            return self.answer(query, "Предсказание уже открыто или устарело.")
+        pressed = state.setdefault("pressed", [])
+        uid = query["from"]["id"]
+        ids = [p["id"] for p in people]
+        if uid not in ids:
+            return self.answer(query)
+        if uid in pressed:
+            return self.answer(query, "Ты уже нажал(а). Ждём второго.")
+        pressed.append(uid)
+        if len(pressed) < len(ids):
+            self.store.save(key, state)
+            self.answer(query, f"Нажал(а)! Осталось ещё {len(ids) - len(pressed)}.")
+            return self.edit(
+                message, conn_id,
+                "🔮 <b>Предсказание на сегодня</b>\n"
+                f"Нажали: {len(pressed)} из {len(ids)}. Ждём второго…",
+                {"inline_keyboard": [[
+                    button("🔮 Вытянуть", f"predict:draw:{int(now)}")
+                ]]})
+        choice = random.choice(PREDICTIONS)
+        state = {"stage": "done", "text": choice, "last": now}
+        self.store.save(key, state)
+        self.answer(query, "Шар открыт!")
+        return self.edit(
+            message, conn_id,
+            "🔮 <b>Предсказание на сегодня</b>\n"
+            f"<blockquote>{html.escape(choice)}</blockquote>\n"
+            "<i>Открыли вместе — значит, сбудется 😉</i>")
 
     def remind(self):
         now = self.clock()
@@ -1858,6 +1984,10 @@ class Bot:
         if not ctx:
             return self.answer(query, "У бота нет права отвечать в этом чате")
         scope, conn_id, people = ctx
+        if data.startswith("sora:"):
+            return self.on_sora_choose(query, message, conn_id, scope, people, data.split(":", 1)[1])
+        if data.startswith("predict:"):
+            return self.on_predict_draw(query, message, conn_id, scope, people, self.clock())
         user, now = query["from"], self.clock()
         pet = self.store.get(scope)
         if not pet:
